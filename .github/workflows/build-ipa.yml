@@ -1,0 +1,79 @@
+name: Build unsigned IPA
+
+# Форк FogHub для moonlight-ios: собирает неподписанный .ipa для установки через AltStore или Sideloadly
+# (пользователь подписывает его своим Apple ID). Сертификаты Apple и секреты в репозитории не используются.
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  ipa:
+    name: Unsigned IPA (iOS)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Toolchain
+        run: xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Stamp commit into Info.plist (shown in the app's «Журнал»)
+        run: /usr/libexec/PlistBuddy -c "Add :FHGitCommit string $(git rev-parse --short HEAD)" Limelight/Limelight-Info.plist
+
+      - name: Archive (Release, iphoneos, signing disabled)
+        run: |
+          set -o pipefail
+          xcodebuild -project Moonlight.xcodeproj -scheme Moonlight -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/Moonlight.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" \
+            archive | tee "$RUNNER_TEMP/xcodebuild.log" | grep -E "error:|warning: .*FogHub|\*\* ARCHIVE" || true
+          test -d "$RUNNER_TEMP/Moonlight.xcarchive/Products/Applications/Moonlight.app"
+
+      - name: Package Payload/*.app into unsigned .ipa
+        run: |
+          set -eu
+          VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$RUNNER_TEMP/Moonlight.xcarchive/Products/Applications/Moonlight.app/Info.plist")
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          IPA="Moonlight-FogHub-${VERSION}-${SHORT_SHA}-unsigned.ipa"
+          mkdir -p "$RUNNER_TEMP/pkg/Payload"
+          cp -R "$RUNNER_TEMP/Moonlight.xcarchive/Products/Applications/Moonlight.app" "$RUNNER_TEMP/pkg/Payload/"
+          (cd "$RUNNER_TEMP/pkg" && zip -qry "$GITHUB_WORKSPACE/$IPA" Payload)
+          ls -la "$IPA"
+          echo "IPA=$IPA" >> "$GITHUB_ENV"
+          {
+            echo "### Unsigned IPA"
+            echo ""
+            echo "- File: \`$IPA\` (artifact **Moonlight-FogHub-unsigned-ipa**)"
+            echo "- Install with AltStore or Sideloadly (they sign it with your Apple ID)."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: Moonlight-FogHub-unsigned-ipa
+          path: ${{ env.IPA }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: xcodebuild-log
+          path: ${{ runner.temp }}/xcodebuild.log
+          if-no-files-found: ignore

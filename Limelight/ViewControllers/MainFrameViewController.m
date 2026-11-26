@@ -26,6 +26,14 @@
 #import "TemporaryApp.h"
 #import "IdManager.h"
 #import "ConnectionHelper.h"
+#if !TARGET_OS_TV
+// Форк FogHub
+#import "FHViewController.h"
+#import "FHActions.h"
+#import "FHClient.h"
+#import "FHAutoPair.h"
+#import "FHDiagLog.h"
+#endif
 
 #if !TARGET_OS_TV
 #import "SettingsViewController.h"
@@ -55,6 +63,9 @@
     bool _background;
 #if TARGET_OS_TV
     UITapGestureRecognizer* _menuRecognizer;
+#else
+    UIBarButtonItem* _fogHubButton;
+    UIBarButtonItem* _upButtonStrong;   // Аутлет _upButton слабый; держим сильную ссылку, пока кнопка убрана с панели
 #endif
 }
 static NSMutableSet* hostList;
@@ -73,6 +84,21 @@ static NSMutableSet* hostList;
                 [self showHostSelectionView];
             }];
         }]];
+#if !TARGET_OS_TV
+        // Форк FogHub: если этот хост принадлежит FogHub, предлагаем бронь с текущим PIN сопряжения.
+        // Бронь всё равно запускается только после подтверждения пользователя.
+        NSInteger fhPcId = [[FHClient shared] pcIdForMoonlightAddress:self->_selectedHost.activeAddress];
+        if (fhPcId == 0) fhPcId = [[FHClient shared] pcIdForMoonlightAddress:self->_selectedHost.address];
+        if (fhPcId > 0) {
+            [self->_pairAlert addAction:[UIAlertAction actionWithTitle:@"FogHub: забронировать с этим PIN…" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+                // Сопряжение остаётся ждать в фоне и завершится, когда FogHub передаст PIN на ПК.
+                // Ждём закрытия алерта сопряжения перед показом экрана поверх него.
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [FHViewController presentFrom:[self activeViewController] bookPcId:fhPcId pin:PIN];
+                });
+            }]];
+        }
+#endif
         [[self activeViewController] presentViewController:self->_pairAlert animated:YES completion:nil];
     });
 }
@@ -116,15 +142,29 @@ static NSMutableSet* hostList;
     });
 }
 
+// Форк FogHub: в оригинале заголовок правой кнопки («Select New Host») сбрасывался в nil, когда хост не выбран.
+// На iOS 26 (Liquid Glass) кнопка без текста остаётся видимой и нажимаемой подложкой, поэтому убираем её с панели,
+// оставляя справа кнопку FogHub.
+- (void)rebuildRightBarItems:(BOOL)showUpButton {
+#if !TARGET_OS_TV
+    NSMutableArray* items = [NSMutableArray array];
+    if (_fogHubButton != nil) [items addObject:_fogHubButton];   // Первый элемент отображается самым правым
+    if (showUpButton && _upButtonStrong != nil) [items addObject:_upButtonStrong];
+    self.navigationItem.rightBarButtonItems = items;
+#endif
+}
+
 - (void)disableUpButton {
 #if !TARGET_OS_TV
-    [self->_upButton setTitle:nil];
+    [self->_upButtonStrong setTitle:nil];
+    [self rebuildRightBarItems:NO];
 #endif
 }
 
 - (void)enableUpButton {
 #if !TARGET_OS_TV
-    [self->_upButton setTitle:@"Select New Host"];
+    [self->_upButtonStrong setTitle:@"Select New Host"];
+    [self rebuildRightBarItems:YES];
 #endif
 }
 
@@ -565,41 +605,47 @@ static NSMutableSet* hostList;
     [alertController addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     [alertController addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
         NSString* hostAddress = [((UITextField*)[[alertController textFields] objectAtIndex:0]).text trim];
-        [self showLoadingFrame:^{
-            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
-                [self->_discMan discoverHost:hostAddress withCallback:^(TemporaryHost* host, NSString* error){
-                    if (host != nil) {
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            [self hideLoadingFrame:^{
-                                @synchronized(hostList) {
-                                    [hostList addObject:host];
-                                }
-                                [self updateHosts];
-                            }];
-                        });
-                    } else {
-                        unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443,
-                                                                                ML_PORT_FLAG_TCP_47984 | ML_PORT_FLAG_TCP_47989);
-                        if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
-                            error = [error stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
-                        }
-                        
-                        UIAlertController* hostNotFoundAlert = [UIAlertController alertControllerWithTitle:@"Add Host Manually" message:error preferredStyle:UIAlertControllerStyleAlert];
-                        [Utils addHelpOptionToDialog:hostNotFoundAlert];
-                        [hostNotFoundAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                            [self hideLoadingFrame:^{
-                                [[self activeViewController] presentViewController:hostNotFoundAlert animated:YES completion:nil];
-                            }];
-                        });
-                    }
-                }];
-            });
-        }];
+        [self addHostWithAddress:hostAddress];
     }]];
     [alertController addTextFieldWithConfigurationHandler:nil];
     [[self activeViewController] presentViewController:alertController animated:YES completion:nil];
 }
+
+// Общий путь для ручного добавления хоста и кнопки «Добавить в Moonlight» из FogHub.
+- (void) addHostWithAddress:(NSString*)hostAddress {
+    [self showLoadingFrame:^{
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+            [self->_discMan discoverHost:hostAddress withCallback:^(TemporaryHost* host, NSString* error){
+                if (host != nil) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self hideLoadingFrame:^{
+                            @synchronized(hostList) {
+                                [hostList addObject:host];
+                            }
+                            [self updateHosts];
+                        }];
+                    });
+                } else {
+                    unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443,
+                                                                            ML_PORT_FLAG_TCP_47984 | ML_PORT_FLAG_TCP_47989);
+                    if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
+                        error = [error stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
+                    }
+                    
+                    UIAlertController* hostNotFoundAlert = [UIAlertController alertControllerWithTitle:@"Add Host Manually" message:error preferredStyle:UIAlertControllerStyleAlert];
+                    [Utils addHelpOptionToDialog:hostNotFoundAlert];
+                    [hostNotFoundAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [self hideLoadingFrame:^{
+                            [[self activeViewController] presentViewController:hostNotFoundAlert animated:YES completion:nil];
+                        }];
+                    });
+                }
+            }];
+        });
+    }];
+}
+
 
 - (void) prepareToStreamApp:(TemporaryApp *)app {
     _streamConfig = [[StreamConfiguration alloc] init];
@@ -919,6 +965,91 @@ static NSMutableSet* hostList;
     [self adjustScrollViewForSafeArea:self->hostScrollView];
 }
 
+#if !TARGET_OS_TV
+- (void)showFogHub {
+    [FHViewController presentFrom:self];
+}
+
+// Форк FogHub: связка для FHAutoPair (бронь и сопряжение в одно нажатие).
+- (TemporaryHost*)fhHostForAddress:(NSString*)address {
+    @synchronized(hostList) {
+        for (TemporaryHost* h in hostList) {
+            if ([h.address isEqualToString:address] || [h.activeAddress isEqualToString:address] ||
+                [h.externalAddress isEqualToString:address] || [h.localAddress isEqualToString:address]) {
+                return h;
+            }
+        }
+    }
+    return nil;
+}
+
+- (void)setUpFogHubBridge {
+    __weak MainFrameViewController* weakMain = self;
+    FHMoonlightBridge* bridge = [FHMoonlightBridge shared];
+    bridge.clientCert = _clientCert;
+    bridge.discover = ^(NSString* address, void (^done)(TemporaryHost*, NSString*)) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            MainFrameViewController* m = weakMain;
+            if (m == nil) { done(nil, @"Moonlight closed"); return; }
+            [m->_discMan discoverHost:address withCallback:^(TemporaryHost* host, NSString* error) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    MainFrameViewController* m2 = weakMain;
+                    if (host != nil) {
+                        @synchronized(hostList) { [hostList addObject:host]; }
+                        [m2 updateHosts];
+                        done(host, nil);
+                        return;
+                    }
+                    // Если ПК уже известен (совпал uuid), discoverHost обновляет его адрес и возвращает nil.
+                    TemporaryHost* existing = [m2 fhHostForAddress:address];
+                    if (existing != nil) { done(existing, nil); return; }
+                    done(nil, error);
+                });
+            }];
+        });
+    };
+    bridge.pauseDiscovery = ^{   // Блокирующий вызов; FHAutoPair вызывает его вне главного потока
+        MainFrameViewController* m = weakMain;
+        [m->_discMan stopDiscoveryBlocking];
+    };
+    bridge.resumeDiscovery = ^{
+        MainFrameViewController* m = weakMain;
+        if (m != nil && !m->_background) [m->_discMan startDiscovery];
+    };
+    bridge.hostPaired = ^(TemporaryHost* host) {
+        MainFrameViewController* m = weakMain;
+        if (m == nil) return;
+        @synchronized(hostList) { [hostList addObject:host]; }
+        [[[DataManager alloc] init] updateHost:host];
+        [m updateHosts];
+    };
+    // Открывает список приложений ПК прямо из FogHub: закрываем весь стек модальных экранов FogHub от корня окна,
+    // чтобы экран списка приложений не оказался скрытым под листом FogHub, и запускаем обычный hostClicked.
+    bridge.openHost = ^(TemporaryHost* host) {
+        MainFrameViewController* m = weakMain;
+        if (m == nil || host == nil) return;
+        UIViewController* root = m.view.window.rootViewController ?: [UIApplication sharedApplication].keyWindow.rootViewController;
+        NSUInteger depth = 0;
+        for (UIViewController* vc = root.presentedViewController; vc != nil; vc = vc.presentedViewController) depth++;
+        [[FHDiagLog shared] add:@"moonlight" text:[NSString stringWithFormat:@"Открыть ПК «%@»: закрываю экранов FogHub: %lu, затем список приложений",
+                                                   host.name ?: @"?", (unsigned long)depth]];
+        void (^open)(void) = ^{
+            MainFrameViewController* m2 = weakMain;
+            if (m2 == nil) return;
+            if (m2.navigationController.topViewController != m2) [m2.navigationController popToViewController:m2 animated:NO];
+            [[FHDiagLog shared] add:@"moonlight" text:[NSString stringWithFormat:@"hostClicked «%@» (state %d, pair %d, apps %lu)",
+                                                       host.name ?: @"?", (int)host.state, (int)host.pairState, (unsigned long)host.appList.count]];
+            [m2 hostClicked:host view:nil];
+        };
+        if (root.presentedViewController != nil) [root dismissViewControllerAnimated:YES completion:open];
+        else open();
+    };
+    bridge.hostForAddress = ^TemporaryHost*(NSString* address) {
+        return [weakMain fhHostForAddress:address];
+    };
+}
+#endif
+
 - (void)viewDidLoad
 {
     [super viewDidLoad];
@@ -929,9 +1060,25 @@ static NSMutableSet* hostList;
     [_settingsButton setAction:@selector(revealToggle:)];
     
     // Set the host name button action. When it's tapped, it'll show the host selection view.
-    [_upButton setTarget:self];
-    [_upButton setAction:@selector(showHostSelectionView)];
-    [self disableUpButton];
+    _upButtonStrong = _upButton;
+    [_upButtonStrong setTarget:self];
+    [_upButtonStrong setAction:@selector(showHostSelectionView)];
+    
+    // Форк FogHub: кнопка входа на экран FogHub (список ПК, бронь, баланс, сессии)
+    _fogHubButton = [[UIBarButtonItem alloc] initWithTitle:@"FogHub" style:UIBarButtonItemStylePlain target:self action:@selector(showFogHub)];
+    _fogHubButton.accessibilityLabel = @"FogHub: облачные ПК";
+    [self disableUpButton];   // Сразу собирает правые кнопки панели: [FogHub] (+ «Select New Host» при открытом хосте)
+    [self setUpFogHubBridge];
+    __weak MainFrameViewController* weakMain = self;
+    [FHActions setAddHostHandler:^(NSString* address) {
+        MainFrameViewController* strongMain = weakMain;
+        if (strongMain == nil) return;
+        if (strongMain.presentedViewController != nil) {
+            [strongMain dismissViewControllerAnimated:YES completion:^{ [strongMain addHostWithAddress:address]; }];
+        } else {
+            [strongMain addHostWithAddress:address];
+        }
+    }];
     
     // Set the gesture
     [self.view addGestureRecognizer:self.revealViewController.panGestureRecognizer];
@@ -967,6 +1114,9 @@ static NSMutableSet* hostList;
     [CryptoManager generateKeyPairUsingSSL];
     _uniqueId = [IdManager getUniqueId];
     _clientCert = [CryptoManager readCertFromFile];
+#if !TARGET_OS_TV
+    [FHMoonlightBridge shared].clientCert = _clientCert;
+#endif
 
     _appManager = [[AppAssetManager alloc] initWithCallback:self];
     _opQueue = [[NSOperationQueue alloc] init];

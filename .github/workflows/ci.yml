@@ -1,10 +1,8 @@
 name: CI
 
+# Форк FogHub: оригинальный CI для симуляторов переведён в ручной запуск, чтобы экономить минуты macOS в приватном репозитории.
+# Основной рабочий процесс форка описан в build-ipa.yml.
 on:
-  push:
-  pull_request:
-    branches:
-      - master
   workflow_dispatch:
 
 concurrency:

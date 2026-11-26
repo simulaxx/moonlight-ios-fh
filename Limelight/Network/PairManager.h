@@ -15,6 +15,11 @@
 - (void) pairFailed:(NSString*)message;
 - (void) alreadyPaired;
 
+@optional
+// Форк FogHub: вызывается в потоке сопряжения прямо перед блокирующим запросом getservercert.
+// С этого момента хост ждёт ввода PIN, и FogHub может отправлять бронь.
+- (void) pairRequestWillSend;
+
 @end
 
 @interface PairManager : NSOperation
