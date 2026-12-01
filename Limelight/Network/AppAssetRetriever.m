@@ -24,7 +24,10 @@ static const int MAX_ATTEMPTS = 5;
         AppAssetResponse* appAssetResp = [[AppAssetResponse alloc] init];
         [hMan executeRequestSynchronously:[HttpRequest requestForResponse:appAssetResp withUrlRequest:[hMan newAppAssetRequestWithAppId:self.app.id]]];
 
-        if (appAssetResp.data != nil) {
+        // Кэшируем только валидное изображение: тело ошибки (HTML и т.п.) писать в кэш нельзя.
+        // HTTP-статус для asset-ответов не сохраняется (AppAssetResponse всегда -1),
+        // поэтому проверяем декодируемость картинки.
+        if (appAssetResp.data.length > 0 && [UIImage imageWithData:appAssetResp.data] != nil) {
             NSString* boxArtPath = [AppAssetManager boxArtPathForApp:self.app];
             [[NSFileManager defaultManager] createDirectoryAtPath:[boxArtPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
             [appAssetResp.data writeToFile:boxArtPath atomically:NO];

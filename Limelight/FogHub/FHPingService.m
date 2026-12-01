@@ -2,6 +2,8 @@
 //  FHPingService.m
 //  Moonlight (форк FogHub)
 //
+//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//
 
 #import "FHPingService.h"
 #import "FHPing.h"
@@ -42,50 +44,96 @@ static const NSUInteger kMaxPreviewFetches = 2;
     return self;
 }
 
-- (FHPingResult *)resultForPc:(NSInteger)pcId { return self.results[@(pcId)]; }
-- (BOOL)isMeasuring:(NSInteger)pcId { return [self.inFlight containsObject:@(pcId)] || [self.queue containsObject:@(pcId)]; }
-
-- (void)requestPcs:(NSArray<NSNumber *> *)pcIds force:(BOOL)force {
-    NSDate *now = [NSDate date];
-    for (NSNumber *n in pcIds) {
-        if ([self.inFlight containsObject:n] || [self.queue containsObject:n]) continue;
-        FHPingResult *r = self.results[n];
-        if (!force && r && [now timeIntervalSinceDate:r.at] < self.minInterval) continue;
-        [self.queue addObject:n];
-    }
-    [self pump];
+- (FHPingResult *)resultForPc:(NSInteger)pcId {
+    @synchronized (self) { return self.results[@(pcId)]; }
 }
 
-- (void)cancelPending { [self.queue removeAllObjects]; }
+- (BOOL)isMeasuring:(NSInteger)pcId {
+    @synchronized (self) {
+        return [self.inFlight containsObject:@(pcId)] || [self.queue containsObject:@(pcId)];
+    }
+}
+
+- (void)requestPcs:(NSArray<NSNumber *> *)pcIds force:(BOOL)force {
+    NSArray<NSNumber *> *ids = [pcIds copy] ?: @[];
+    void (^work)(void) = ^{
+        NSDate *now = [NSDate date];
+        @synchronized (self) {
+            for (NSNumber *n in ids) {
+                if (force) [self.previewFailedAt removeObjectForKey:n];
+                if ([self.inFlight containsObject:n] || [self.queue containsObject:n]) continue;
+                FHPingResult *r = self.results[n];
+                if (!force && r && [now timeIntervalSinceDate:r.at] < self.minInterval) continue;
+                [self.queue addObject:n];
+            }
+        }
+        [self pump];
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
+
+- (void)cancelPending {
+    void (^work)(void) = ^{
+        @synchronized (self) { [self.queue removeAllObjects]; }
+    };
+    if ([NSThread isMainThread]) work();
+    else dispatch_async(dispatch_get_main_queue(), work);
+}
 
 - (void)pump {
-    while (self.queue.count > 0 && self.probes + self.previews < kMaxProbes) {
-        NSNumber *n = self.queue.firstObject;
-        NSString *addr = [[FHClient shared] bestMoonlightAddress:n.integerValue];
-        if (!addr && self.previews >= kMaxPreviewFetches) break;
-        [self.queue removeObjectAtIndex:0];
-        [self.inFlight addObject:n];
-        if (addr) [self probe:n address:addr];
-        else [self resolveThenProbe:n];
+    while (self.probes + self.previews < kMaxProbes) {
+        NSArray<NSNumber *> *snapshot = nil;
+        @synchronized (self) { snapshot = [self.queue array]; }
+        if (snapshot.count == 0) break;
+
+        NSNumber *picked = nil;
+        NSString *pickedAddr = nil;
+        for (NSNumber *cand in snapshot) {
+            NSString *addr = [[FHClient shared] bestMoonlightAddress:cand.integerValue];
+            if (addr.length > 0 || self.previews < kMaxPreviewFetches) {
+                picked = cand;
+                pickedAddr = addr.length > 0 ? addr : nil;
+                break;
+            }
+        }
+        if (!picked) break;
+
+        BOOL dequeued = NO;
+        @synchronized (self) {
+            if ([self.queue containsObject:picked]) {
+                [self.queue removeObject:picked];
+                [self.inFlight addObject:picked];
+                dequeued = YES;
+            }
+        }
+        if (!dequeued) continue;
+        if (pickedAddr) [self probe:picked address:pickedAddr];
+        else [self resolveThenProbe:picked];
     }
 }
 
 - (void)resolveThenProbe:(NSNumber *)n {
-    NSDate *failed = self.previewFailedAt[n];
+    NSDate *failed = nil;
+    @synchronized (self) { failed = self.previewFailedAt[n]; }
     if (failed && [[NSDate date] timeIntervalSinceDate:failed] < 300) {   // Не долбим повторно страницы без скрипта с адресом
         [self finish:n ms:-1 target:@"адрес неизвестен"];
         return;
     }
     self.previews += 1;
     __weak FHPingService *weakSelf = self;
-    [[FHClient shared] fetchPreview:n.integerValue completion:^(FHPc *pc, NSArray *games, NSError *error) {
+    [[FHClient shared] fetchPreviewExtras:n.integerValue completion:^(BOOL ps5, NSString *moonlightAddr, NSError *error) {
         FHPingService *s = weakSelf; if (!s) return;
         s.previews -= 1;
-        NSString *addr = [[FHClient shared] bestMoonlightAddress:n.integerValue];
-        if (!addr) {
-            s.previewFailedAt[n] = [NSDate date];
+        NSString *best = [[FHClient shared] bestMoonlightAddress:n.integerValue];
+        NSString *addr = best.length > 0 ? best : (moonlightAddr.length > 0 ? moonlightAddr : nil);
+        if (!addr.length) {
+            if (!error) {
+                @synchronized (s) { s.previewFailedAt[n] = [NSDate date]; }
+            }
             [s finish:n ms:-1 target:@"адрес неизвестен"];
         } else {
+            @synchronized (s) { [s.previewFailedAt removeObjectForKey:n]; }
             [s probe:n address:addr];
         }
         [s pump];
@@ -111,8 +159,10 @@ static const NSUInteger kMaxPreviewFetches = 2;
 - (void)finish:(NSNumber *)n ms:(NSInteger)ms target:(NSString *)target {
     FHPingResult *r = [FHPingResult new];
     r.ms = ms; r.at = [NSDate date]; r.target = target;
-    self.results[n] = r;
-    [self.inFlight removeObject:n];
+    @synchronized (self) {
+        self.results[n] = r;
+        [self.inFlight removeObject:n];
+    }
     [[NSNotificationCenter defaultCenter] postNotificationName:FHPingUpdatedNotification object:self userInfo:@{@"pcId": n}];
 }
 

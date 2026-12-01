@@ -21,11 +21,22 @@
 
 // Sunshine extension
 #define TAG_EXTERNAL_PORT @"ExternalPort"
+#define TAG_APP_VERSION @"appversion"
+#define TAG_GFE_VERSION @"GfeVersion"
+#define TAG_SERVER_CODEC_MODE_SUPPORT @"ServerCodecModeSupport"
+
+// Apollo extensions
+#define TAG_VIRTUAL_DISPLAY_CAPABLE @"VirtualDisplayCapable"
+#define TAG_VIRTUAL_DISPLAY_DRIVER_READY @"VirtualDisplayDriverReady"
+#define TAG_PERMISSION @"Permission"
 
 @interface ServerInfoResponse : HttpResponse <Response>
 
 - (void) populateWithData:(NSData *)data;
 - (void) populateHost:(TemporaryHost*)host;
+- (BOOL) isApolloHost;
+- (NSString *) hostSoftwareSummary;
+- (void) logHostSoftwareIfChanged;
 
 @end
 

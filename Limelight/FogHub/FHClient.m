@@ -2,17 +2,33 @@
 //  FHClient.m
 //  Moonlight (форк FogHub)
 //
+//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//
 
 #import "FHClient.h"
 #import "FHParser.h"
 #import "FHKeychain.h"
 #import "FHDiagLog.h"
+#import "FHRequestPolicy.h"
+#import "FHSchema.h"
 
 NSString *const FHBaseURL = @"https://foghub.ru";
+NSString *const FHApiBasePath = @"/gamer/user";
+NSString *const FHApiPcBasePath = @"/gamer/pc";
+NSString *const FHApiGameBasePath = @"/gamer/game";
+NSString *const FHApiSessionBasePath = @"/gamer/session";
 NSString *const FHAddMoonlightHostNotification = @"FHAddMoonlightHostNotification";
 NSString *const FHErrorDomain = @"ru.foghub.moonlight";
+NSString *const FHRequires2FAErrorKey = @"FHRequires2FA";
+NSString *const FHSessionRefreshedErrorKey = @"FHSessionRefreshed";
 
 static NSString *const kUA = @"Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1";
+
+typedef NS_ENUM(NSInteger, FHApiAuthMode) {
+    FHApiAuthNone = 0,     // Публичный метод без токена
+    FHApiAuthOptional,     // Передаём Bearer, если есть; при 401 после проверки Keychain повторяем без токена
+    FHApiAuthRequired,     // Обязательный Bearer; при отсутствии/401 обновляем через Keychain (если нет 2FA)
+};
 
 typedef void (^FHResponseBlock)(NSHTTPURLResponse * _Nullable resp, NSString *body, NSData * _Nullable data, NSError * _Nullable err);
 
@@ -20,32 +36,129 @@ static NSError *FHError(NSInteger code, NSString *msg) {
     return [NSError errorWithDomain:FHErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey: msg}];
 }
 
-@implementation FHBookingResult
-- (instancetype)init { if ((self = [super init])) { _siteMessages = @[]; } return self; }
-- (NSString *)summary {
-    NSMutableString *s = [NSMutableString string];
-    if (self.httpStatus == 0) [s appendFormat:@"нет ответа сайта (%@ %ld)", self.error.domain ?: @"?", (long)self.error.code];
-    else [s appendFormat:@"сайт ответил HTTP %ld", (long)self.httpStatus];
-    if (self.location.length) [s appendFormat:@" → %@", self.location];
-    switch (self.outcome) {
-        case FHBookingOutcomeFormReturned: [s appendString:@", снова показал форму брони"]; break;
-        case FHBookingOutcomeNotLoggedIn: [s appendString:@", вход истёк"]; break;
-        default: if (self.httpStatus == 200 && self.pageTitle.length) [s appendFormat:@", страница «%@»", self.pageTitle]; break;
+static BOOL FHJsonBool(id _Nullable v) {
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v boolValue];
+    if ([v isKindOfClass:[NSString class]]) {
+        NSString *s = [(NSString *)v lowercaseString];
+        return [s isEqualToString:@"1"] || [s isEqualToString:@"true"] || [s isEqualToString:@"yes"];
     }
-    if (self.siteMessages.count) [s appendFormat:@". Сайт: «%@»", [self.siteMessages componentsJoinedByString:@"»; «"]];
-    return s;
+    return NO;
 }
+
+static BOOL FHHasNumericValue(id _Nullable v) {
+    if (v == nil || v == [NSNull null]) return NO;
+    if ([v isKindOfClass:[NSNumber class]]) {
+        return CFGetTypeID((__bridge CFTypeRef)v) != CFBooleanGetTypeID();
+    }
+    if ([v isKindOfClass:[NSString class]]) {
+        NSString *s = [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (s.length == 0) return NO;
+        NSScanner *sc = [NSScanner scannerWithString:s];
+        sc.charactersToBeSkipped = nil;
+        double d = 0;
+        return [sc scanDouble:&d] && sc.isAtEnd;
+    }
+    return NO;
+}
+
+static BOOL FHMetaInt(NSDictionary * _Nullable meta, NSString *key, NSInteger *outVal) {
+    if (![meta isKindOfClass:[NSDictionary class]]) return NO;
+    id v = meta[key];
+    if (v == nil || v == [NSNull null]) return NO;
+    if ([v isKindOfClass:[NSNumber class]]) {
+        if (CFGetTypeID((__bridge CFTypeRef)v) == CFBooleanGetTypeID()) return NO;
+        if (outVal) *outVal = [v integerValue];
+        return YES;
+    }
+    if ([v isKindOfClass:[NSString class]]) {
+        NSString *s = [(NSString *)v stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (s.length == 0) return NO;
+        NSScanner *sc = [NSScanner scannerWithString:s];
+        sc.charactersToBeSkipped = nil;
+        NSInteger iv = 0;
+        if ([sc scanInteger:&iv] && sc.isAtEnd) {
+            if (outVal) *outVal = iv;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void FHDeliverCompletion(void (^ _Nullable block)(void)) {
+    if (!block) return;
+    if ([NSThread isMainThread]) block();
+    else dispatch_async(dispatch_get_main_queue(), block);
+}
+
+static NSString *FHTruncateString(NSString * _Nullable s, NSUInteger maxLen) {
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    if (maxLen == 0 || trimmed.length <= maxLen) return trimmed;
+    NSRange r = [trimmed rangeOfComposedCharacterSequenceAtIndex:maxLen - 1];
+    NSUInteger cut = (NSMaxRange(r) <= maxLen) ? NSMaxRange(r) : r.location;
+    return [trimmed substringToIndex:cut];
+}
+
+@interface FHCachedPlayInfoEntry : NSObject
+@property (nonatomic, strong) FHPlayInfo *info;
+@property (nonatomic, strong) NSDate *fetchedAt;
+@end
+
+@implementation FHCachedPlayInfoEntry
+@end
+
+@interface FHPendingBookingContext : NSObject
+@property (nonatomic) NSInteger bonusMinutesAtStart;
+@property (nonatomic) int64_t priceKopecks;
+@property (nonatomic, strong, nullable) NSNumber *priceInsecureKopecks;
+@property (nonatomic, strong) NSDate *createdAt;
+@end
+
+@implementation FHPendingBookingContext
+@end
+
+@interface FHSessionStartContext : NSObject
+@property (nonatomic) NSInteger bonusMinutesAtStart;
+@property (nonatomic, strong) NSDate *localStartDate;
+@property (nonatomic) int64_t priceKopecks;
+@property (nonatomic, strong, nullable) NSNumber *priceInsecureKopecks;
+@end
+
+@implementation FHSessionStartContext
 @end
 
 @interface FHClient () <NSURLSessionTaskDelegate>
 @property (nonatomic, strong) NSURLSession *session;
-@property (nonatomic, readwrite) BOOL loggedIn;
+@property (nonatomic, copy, nullable) NSString *apiToken;
+@property (nonatomic, readwrite) BOOL webLoggedIn;
+@property (nonatomic, readwrite) BOOL webLoginBlockedBy2FA;
+@property (nonatomic, strong, readwrite, nullable) FHUser *currentUser;
+@property (nonatomic, strong, readwrite, nullable) FHNotificationsSettings *notificationsSettings;
 @property (nonatomic, copy, readwrite, nullable) NSString *lastBalance;
+@property (nonatomic, strong, readwrite, nullable) FHRateLimitInfo *lastRateLimit;
+@property (nonatomic, copy, readwrite) NSArray<FHRegion *> *regions;
+
+@property (nonatomic, copy, readwrite, nullable) NSString *pendingTwoFactorToken;
+@property (nonatomic, copy, readwrite, nullable) NSString *pendingTwoFactorMessage;
+@property (nonatomic, copy, nullable) NSString *pendingUsername;
+@property (nonatomic, copy, nullable) NSString *pendingPassword;
+
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *moonlight;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *previewMoonlight;
 @property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSArray<FHGame *> *> *pcGames;
-@property (nonatomic, strong) NSMutableArray *loginWaiters;
-@property (nonatomic) BOOL loginRunning;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *gameLogosById;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, FHCachedPlayInfoEntry *> *playInfoByPc;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, FHPendingBookingContext *> *pendingBookingByPc;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, FHSessionStartContext *> *sessionStartContextById;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, NSString *> *apiRegionNames;
+@property (nonatomic, strong) NSMutableArray<FHRegion *> *siteRegions;
+@property (nonatomic, strong) NSMutableArray *webLoginWaiters;
+@property (nonatomic) BOOL webLoginRunning;
+@property (atomic) NSUInteger authEpoch;
+@property (nonatomic) BOOL apiLoginRunning;
+@property (nonatomic, copy, nullable) NSString *apiLoginKey;
+@property (nonatomic, strong) NSMutableArray *apiLoginWaiters;
+@property (nonatomic) BOOL regenerateTokenRunning;
+@property (nonatomic, strong) NSMutableArray *regenerateTokenWaiters;
 @property (atomic) NSUInteger requestCounter;
 @end
 
@@ -60,26 +173,48 @@ static NSError *FHError(NSInteger code, NSString *msg) {
 - (instancetype)init {
     if ((self = [super init])) {
         NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        cfg.URLCache = nil;
+        cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
         cfg.HTTPAdditionalHeaders = @{@"User-Agent": kUA, @"Accept-Language": @"ru-RU,ru;q=0.9"};
         cfg.timeoutIntervalForRequest = 15;
+        cfg.timeoutIntervalForResource = 30;
         cfg.HTTPShouldSetCookies = YES;
         cfg.HTTPCookieAcceptPolicy = NSHTTPCookieAcceptPolicyAlways;
         _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
         _moonlight = [NSMutableDictionary dictionary];
         _previewMoonlight = [NSMutableDictionary dictionary];
         _pcGames = [NSMutableDictionary dictionary];
-        _loginWaiters = [NSMutableArray array];
+        _gameLogosById = [NSMutableDictionary dictionary];
+        _playInfoByPc = [NSMutableDictionary dictionary];
+        _pendingBookingByPc = [NSMutableDictionary dictionary];
+        _sessionStartContextById = [NSMutableDictionary dictionary];
+        _apiRegionNames = [NSMutableDictionary dictionary];
+        _siteRegions = [NSMutableArray array];
+        _webLoginWaiters = [NSMutableArray array];
+        _apiLoginWaiters = [NSMutableArray array];
+        _regenerateTokenWaiters = [NSMutableArray array];
+        _regions = @[];
+        _apiToken = [FHKeychain loadApiToken];
+        if (_apiToken.length) [FHDiagLog addSecret:_apiToken];
     }
     return self;
 }
 
+- (BOOL)loggedIn {
+    return self.apiToken.length > 0 || self.webLoggedIn;
+}
+
+- (BOOL)hasStoredAuth {
+    return [FHKeychain hasAnyAuth] || self.loggedIn;
+}
+
 #pragma mark - NSURLSessionTaskDelegate
 
-// Редиректы не выполняем: Yii2 сообщает об успешном входе и брони через Location в ответе 302.
+// Редиректы не выполняем: Yii2 сообщает о редиректах на /site/login и др. через 302 Location.
 - (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
 willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
  completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
-    [[FHDiagLog shared] add:@"http" text:[NSString stringWithFormat:@"%@ редирект НЕ выполняется: HTTP %ld → %@",
+    [[FHDiagLog shared] add:@"http" text:[NSString stringWithFormat:@"%@ редирект НЕ выполняется: HTTP %ld -> %@",
                                           task.taskDescription ?: @"#?", (long)response.statusCode, request.URL.absoluteString ?: @"?"]];
     completionHandler(nil);
 }
@@ -89,9 +224,7 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLReques
 + (NSString *)formEncode:(NSString *)s {
     static NSCharacterSet *allowed; static dispatch_once_t once;
     dispatch_once(&once, ^{
-        NSMutableCharacterSet *cs = [NSMutableCharacterSet alphanumericCharacterSet];
-        [cs addCharactersInString:@"-._~"];
-        allowed = [cs copy];
+        allowed = [NSCharacterSet characterSetWithCharactersInString:@"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"];
     });
     return [s stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
 }
@@ -104,6 +237,10 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLReques
             [items addObject:[NSURLQueryItem queryItemWithName:k value:query[k]]];
         }
         c.queryItems = items;
+        NSString *pq = c.percentEncodedQuery;
+        if (pq.length) {
+            c.percentEncodedQuery = [pq stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+        }
     }
     return c.URL;
 }
@@ -114,52 +251,90 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLReques
 }
 
 + (BOOL)isRedirect:(NSHTTPURLResponse *)r {
-    return r.statusCode == 301 || r.statusCode == 302 || r.statusCode == 303;
+    return r.statusCode == 301 || r.statusCode == 302 || r.statusCode == 303 || r.statusCode == 307 || r.statusCode == 308;
 }
 
 + (BOOL)isLoginRedirect:(NSHTTPURLResponse *)r {
     return [self isRedirect:r] && [[self location:r] rangeOfString:@"/site/login"].location != NSNotFound;
 }
 
-/// Полное тело пишем в журнал только для страниц аккаунта и брони, а для списков ограничиваемся одной строкой.
++ (NSError *)htmlHttpError:(NSHTTPURLResponse *)resp body:(NSString *)body {
+    NSString *msg = [FHParser siteMessages:body].firstObject;
+    if (!msg.length) msg = [FHParser pageTitle:body];
+    if (!msg.length) msg = [NSString stringWithFormat:@"Ошибка сервера FogHub (HTTP %ld)", (long)resp.statusCode];
+    return FHError(resp.statusCode, msg);
+}
+
+/// Подробное тело в журнал пишем для /gamer/user/*, брони/избранного, деталей/действий с сессиями и резервного /pc/play;
+/// для списков /gamer/pc, /gamer/game, /gamer/session пишем одну строку (кроме ошибок).
 + (BOOL)verbosePath:(NSString *)path {
-    for (NSString *p in @[@"/pc/play", @"/session/", @"/site/login", @"/user/"]) {
+    for (NSString *p in @[@"/gamer/user/", @"/gamer/pc/play", @"/gamer/pc/favorite", @"/gamer/session/", @"/pc/play", @"/session/", @"/site/login", @"/user/"]) {
         if ([path hasPrefix:p]) return YES;
     }
     return NO;
 }
 
 - (void)send:(NSURLRequest *)req completion:(FHResponseBlock)completion {
-    NSUInteger rid = ++self.requestCounter;
-    NSString *tag = [NSString stringWithFormat:@"#%lu", (unsigned long)rid];
-    BOOL verbose = [FHClient verbosePath:req.URL.path ?: @""];
-    NSMutableString *reqLine = [NSMutableString stringWithFormat:@"%@ → %@ %@", tag, req.HTTPMethod, req.URL.absoluteString];
-    if (req.HTTPBody.length) {
-        NSString *b = [[NSString alloc] initWithData:req.HTTPBody encoding:NSUTF8StringEncoding] ?: @"";
-        [reqLine appendFormat:@"\n  форма: %@", [FHDiagLog maskFormBody:b]];
-        [reqLine appendFormat:@"\n  Content-Type: %@; Origin: %@; Referer: %@", [req valueForHTTPHeaderField:@"Content-Type"] ?: @"-",
-                              [req valueForHTTPHeaderField:@"Origin"] ?: @"-", [req valueForHTTPHeaderField:@"Referer"] ?: @"-"];
+    NSUInteger startEpoch = self.authEpoch;
+    NSUInteger retries = [FHRequestPolicy networkRetryCountForMethod:req.HTTPMethod];
+    [self send:req retriesRemaining:retries startEpoch:startEpoch completion:completion];
+}
+
+- (void)send:(NSURLRequest *)req
+retriesRemaining:(NSUInteger)retriesRemaining
+  startEpoch:(NSUInteger)startEpoch
+  completion:(FHResponseBlock)completion {
+    NSURLRequest *reqCopy = [req copy];
+    NSUInteger rid = 0;
+    @synchronized (self) {
+        rid = ++self.requestCounter;
     }
-    NSHTTPCookieStorage *jar = self.session.configuration.HTTPCookieStorage;
-    NSMutableArray *names = [NSMutableArray array];
-    for (NSHTTPCookie *c in [jar cookiesForURL:req.URL]) [names addObject:c.name];
-    [reqLine appendFormat:@"\n  cookies (имена): %@", names.count ? [names componentsJoinedByString:@", "] : @"нет"];
-    if (verbose || req.HTTPBody.length) [[FHDiagLog shared] add:@"http" text:reqLine];
+    NSString *tag = [NSString stringWithFormat:@"#%lu", (unsigned long)rid];
+    NSString *reqPath = reqCopy.URL.path ?: @"";
+    BOOL verbose = [FHClient verbosePath:reqPath];
+    BOOL canRetryGet = (retriesRemaining > 0) && [FHRequestPolicy isSafeMethod:reqCopy.HTTPMethod];
+    NSString *reqCtype = [reqCopy valueForHTTPHeaderField:@"Content-Type"] ?: @"";
+    BOOL isJSONReq = [reqCtype containsString:@"json"];
+    NSMutableString *reqLine = [NSMutableString stringWithFormat:@"%@ -> %@ %@", tag, reqCopy.HTTPMethod, reqCopy.URL.absoluteString];
+    if ([reqCopy valueForHTTPHeaderField:@"Authorization"].length) {
+        [reqLine appendString:@"\n  Authorization: Bearer ***"];
+    }
+    if (reqCopy.HTTPBody.length) {
+        NSString *b = [[NSString alloc] initWithData:reqCopy.HTTPBody encoding:NSUTF8StringEncoding] ?: @"";
+        if (isJSONReq) {
+            [reqLine appendFormat:@"\n  json: %@", [FHDiagLog maskJSONBody:b]];
+        } else {
+            [reqLine appendFormat:@"\n  форма: %@", [FHDiagLog maskFormBody:b]];
+            [reqLine appendFormat:@"\n  Origin: %@; Referer: %@",
+                                  [reqCopy valueForHTTPHeaderField:@"Origin"] ?: @"-", [reqCopy valueForHTTPHeaderField:@"Referer"] ?: @"-"];
+        }
+        [reqLine appendFormat:@"\n  Content-Type: %@", reqCtype.length ? reqCtype : @"-"];
+    }
+    if (![reqPath hasPrefix:@"/gamer/"]) {
+        NSHTTPCookieStorage *jar = self.session.configuration.HTTPCookieStorage;
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSHTTPCookie *c in [jar cookiesForURL:reqCopy.URL]) [names addObject:c.name];
+        [reqLine appendFormat:@"\n  cookies (имена): %@", names.count ? [names componentsJoinedByString:@", "] : @"нет"];
+    }
+    if (verbose || reqCopy.HTTPBody.length) [[FHDiagLog shared] add:@"http" text:reqLine];
     CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
-    NSURLSessionDataTask *task = [self.session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    __weak FHClient *weakSelf = self;
+    NSURLSessionDataTask *task = [self.session dataTaskWithRequest:reqCopy completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         NSString *body = @"";
         if (data.length) {
             body = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
                 ?: [[NSString alloc] initWithData:data encoding:NSWindowsCP1251StringEncoding] ?: @"";
         }
         NSHTTPURLResponse *http = [response isKindOfClass:[NSHTTPURLResponse class]] ? (NSHTTPURLResponse *)response : nil;
+        FHRateLimitInfo *rl = http ? [FHParser rateLimitFromHeaders:http.allHeaderFields] : nil;
         long ms = lround((CFAbsoluteTimeGetCurrent() - t0) * 1000);
-        NSMutableString *line = [NSMutableString stringWithFormat:@"%@ ← %@ %@: ", tag, req.HTTPMethod, req.URL.path];
+        NSMutableString *line = [NSMutableString stringWithFormat:@"%@ <- %@ %@: ", tag, reqCopy.HTTPMethod, reqPath];
         if (http) {
             [line appendFormat:@"HTTP %ld за %ld мс; итоговый URL %@", (long)http.statusCode, ms, http.URL.absoluteString ?: @"?"];
             NSString *loc = [http valueForHTTPHeaderField:@"Location"];
             if (loc) [line appendFormat:@"\n  Location: %@", loc];
             [line appendFormat:@"\n  Content-Type: %@", [http valueForHTTPHeaderField:@"Content-Type"] ?: @"-"];
+            if (rl) [line appendFormat:@"\n  RateLimit: %ld/%ld (сброс %ld с)", (long)rl.remaining, (long)rl.limit, (long)rl.resetSeconds];
             NSString *sc = [http valueForHTTPHeaderField:@"Set-Cookie"];
             if (sc) [line appendFormat:@"\n  Set-Cookie (имена): %@", [FHDiagLog maskCookieHeader:sc]];
             [line appendFormat:@"\n  тело: %lu байт", (unsigned long)data.length];
@@ -167,17 +342,46 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLReques
             [line appendFormat:@"нет ответа за %ld мс", ms];
         }
         if (error) [line appendFormat:@"\n  NSError %@ %ld: %@", error.domain, (long)error.code, error.localizedDescription];
-        BOOL interesting = verbose || req.HTTPBody.length || error || (http && http.statusCode >= 300);
+        BOOL interesting = verbose || reqCopy.HTTPBody.length || error || (http && http.statusCode >= 300);
         if (interesting && body.length) {
             NSString *ctype = [http valueForHTTPHeaderField:@"Content-Type"] ?: @"";
             if ([ctype containsString:@"html"]) {
                 [line appendFormat:@"\n  выжимка: %@", [FHDiagLog htmlExtract:body]];
             }
-            [line appendFormat:@"\n  тело (обрезано): %@", [FHDiagLog bodyExcerpt:body limit:2000]];
+            if ([ctype containsString:@"json"]) {
+                [line appendFormat:@"\n  json (маск.): %@", [FHDiagLog maskJSONBody:body]];
+            } else {
+                [line appendFormat:@"\n  тело (обрезано): %@", [FHDiagLog bodyExcerpt:body limit:2000]];
+            }
         }
         if (interesting) [[FHDiagLog shared] add:@"http" text:line];
-        else [[FHDiagLog shared] add:@"http" text:[NSString stringWithFormat:@"%@ %@ %@ → %ld за %ld мс", tag, req.HTTPMethod, req.URL.path, (long)http.statusCode, ms]];
-        dispatch_async(dispatch_get_main_queue(), ^{ completion(http, body, data, error); });
+        else [[FHDiagLog shared] add:@"http" text:[NSString stringWithFormat:@"%@ %@ %@ -> %ld за %ld мс", tag, reqCopy.HTTPMethod, reqPath, (long)http.statusCode, ms]];
+
+        FHClient *s = weakSelf;
+        if (canRetryGet && s != nil && s.authEpoch == startEpoch && [FHRequestPolicy isRetryableNetworkError:error]) {
+            static const NSTimeInterval kGetRetryDelay = 0.6;
+            NSString *logPath = reqPath.length ? reqPath : @"/";
+            [[FHDiagLog shared] add:@"http" text:[NSString stringWithFormat:@"%@ повтор GET %@ через %.1f с (%@ %ld)",
+                                                  tag, logPath, kGetRetryDelay, error.domain, (long)error.code]];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kGetRetryDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                FHClient *s2 = weakSelf;
+                if (!s2 || s2.authEpoch != startEpoch) {
+                    if (s2) {
+                        [[FHDiagLog shared] add:@"http" text:[NSString stringWithFormat:@"%@ повтор GET %@ отменён: сессия изменена", tag, logPath]];
+                        if (rl) s2.lastRateLimit = rl;
+                    }
+                    completion(http, body, data, error);
+                    return;
+                }
+                [s2 send:reqCopy retriesRemaining:(retriesRemaining - 1) startEpoch:startEpoch completion:completion];
+            });
+            return;
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (rl) weakSelf.lastRateLimit = rl;
+            completion(http, body, data, error);
+        });
     }];
     task.taskDescription = tag;
     [task resume];
@@ -204,438 +408,1790 @@ willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLReques
     [self send:req completion:completion];
 }
 
-/// GET для страниц с авторизацией: при редиректе на /site/login один раз входит через Keychain и повторяет запрос.
-- (void)authGetPath:(NSString *)path query:(NSDictionary *)query completion:(FHResponseBlock)completion {
-    __weak FHClient *weakSelf = self;
-    [self getPath:path query:query completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err || !(resp && ([FHClient isLoginRedirect:resp] || [FHParser isLoginPage:body]))) {
-            if (resp && !err) weakSelf.loggedIn = YES;
-            completion(resp, body, data, err);
-            return;
-        }
-        weakSelf.loggedIn = NO;
-        [weakSelf loginFromKeychain:^(BOOL ok, NSString *msg) {
-            if (!ok) {
-                completion(resp, body, data, FHError(401, msg ?: @"Нужен вход в FogHub"));
-                return;
-            }
-            [weakSelf getPath:path query:query completion:completion];
-        }];
+- (NSError *)sessionRefreshedError {
+    return [NSError errorWithDomain:FHErrorDomain code:401 userInfo:@{
+        NSLocalizedDescriptionKey: @"Сессия обновлена — повторите действие",
+        FHSessionRefreshedErrorKey: @YES,
     }];
 }
 
-#pragma mark - Авторизация
+- (BOOL)resendIfSafeForMethod:(nullable NSString *)method path:(NSString *)fullPath reason:(NSString *)reason block:(void (^)(void))block {
+    if (![FHRequestPolicy mayResendAfterAuthFailureForMethod:method]) {
+        [[FHDiagLog shared] add:@"http" text:[NSString stringWithFormat:@"повтор %@ %@ заблокирован (%@)",
+                                              [method uppercaseString] ?: @"?", fullPath ?: @"?", reason ?: @"?"]];
+        return NO;
+    }
+    block();
+    return YES;
+}
+
+/// Выполняет JSON-запрос к официальному API (/gamer/user/* и /gamer/pc*).
+- (void)apiFullPath:(NSString *)fullPath
+             method:(NSString *)method
+              query:(nullable NSDictionary<NSString *, NSString *> *)query
+               body:(nullable NSDictionary *)bodyDict
+           authMode:(FHApiAuthMode)authMode
+           endpoint:(FHEndpoint)endpoint
+         retryOn401:(BOOL)retryOn401
+         completion:(void (^)(NSDictionary * _Nullable json, NSDictionary * _Nullable headers, NSInteger status, BOOL usedAuth, NSError * _Nullable err))completion {
+    NSUInteger epoch = self.authEpoch;
+    if (authMode != FHApiAuthNone && self.apiToken.length == 0) {
+        self.apiToken = [FHKeychain loadApiToken];
+    }
+    if (authMode == FHApiAuthRequired && self.apiToken.length == 0) {
+        NSString *u = nil, *p = nil;
+        if (retryOn401 && [FHKeychain loadUsername:&u password:&p]) {
+            __weak FHClient *weakSelf = self;
+            [self apiLoginWithUsername:u password:p completion:^(FHLoginResult *res) {
+                FHClient *s = weakSelf;
+                if (!s || s.authEpoch != epoch) {
+                    completion(nil, nil, 0, NO, FHError(NSURLErrorCancelled, @"Сессия изменена"));
+                    return;
+                }
+                if (res.outcome == FHLoginOutcomeSuccess) {
+                    [s apiFullPath:fullPath method:method query:query body:bodyDict authMode:authMode endpoint:endpoint retryOn401:NO completion:completion];
+                } else if (res.outcome == FHLoginOutcomeRequires2FA) {
+                    [s resetSessionClearingCredentials:NO clearPending2FA:NO];
+                    NSDictionary *ui = @{
+                        NSLocalizedDescriptionKey: res.message ?: @"Требуется код подтверждения 2FA",
+                        FHRequires2FAErrorKey: @YES,
+                    };
+                    completion(nil, nil, 401, NO, [NSError errorWithDomain:FHErrorDomain code:401 userInfo:ui]);
+                } else {
+                    if (res.error.code == 401) [s resetSessionClearingCredentials:YES clearPending2FA:YES];
+                    completion(nil, nil, (NSInteger)res.error.code, NO, res.error ?: FHError(401, @"Нужен вход в FogHub"));
+                }
+            }];
+            return;
+        }
+        FHDeliverCompletion(^{ completion(nil, nil, 401, NO, FHError(401, @"Нужен вход в FogHub")); });
+        return;
+    }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[self url:fullPath query:query]];
+    req.HTTPMethod = method;
+    [req setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    if (bodyDict != nil) {
+        if (![NSJSONSerialization isValidJSONObject:bodyDict]) {
+            FHDeliverCompletion(^{ completion(nil, nil, 0, NO, FHError(0, @"Не удалось сериализовать JSON")); });
+            return;
+        }
+        NSError *serErr = nil;
+        NSData *jsonData = [NSJSONSerialization dataWithJSONObject:bodyDict options:0 error:&serErr];
+        if (!jsonData) {
+            FHDeliverCompletion(^{ completion(nil, nil, 0, NO, serErr ?: FHError(0, @"Не удалось сериализовать JSON")); });
+            return;
+        }
+        req.HTTPBody = jsonData;
+        [req setValue:@"application/json; charset=UTF-8" forHTTPHeaderField:@"Content-Type"];
+        if ([bodyDict[@"password"] isKindOfClass:[NSString class]]) [FHDiagLog addSecret:bodyDict[@"password"]];
+        if ([bodyDict[@"token"] isKindOfClass:[NSString class]]) [FHDiagLog addSecret:bodyDict[@"token"]];
+        if ([bodyDict[@"two_factor_token"] isKindOfClass:[NSString class]]) [FHDiagLog addSecret:bodyDict[@"two_factor_token"]];
+        if ([bodyDict[@"pin"] isKindOfClass:[NSString class]]) [FHDiagLog addSecret:bodyDict[@"pin"]];
+    }
+    NSString *usedToken = (authMode != FHApiAuthNone && self.apiToken.length > 0) ? [self.apiToken copy] : nil;
+    BOOL attachBearer = (usedToken.length > 0);
+    if (attachBearer) {
+        [FHDiagLog addSecret:usedToken];
+        [req setValue:[NSString stringWithFormat:@"Bearer %@", usedToken] forHTTPHeaderField:@"Authorization"];
+    }
+
+    __weak FHClient *weakSelf = self;
+    [self send:req completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
+        FHClient *s = weakSelf;
+        if (!s) return;
+        if (authMode != FHApiAuthNone && s.authEpoch != epoch) {
+            completion(nil, resp.allHeaderFields, 0, attachBearer, FHError(NSURLErrorCancelled, @"Сессия изменена"));
+            return;
+        }
+        if (err || !resp) {
+            completion(nil, resp.allHeaderFields, 0, attachBearer, err ?: FHError(0, @"Нет связи с foghub.ru"));
+            return;
+        }
+        if (resp.statusCode == 401 && attachBearer && retryOn401) {
+            BOOL mayResend = [FHRequestPolicy mayResendAfterAuthFailureForMethod:method];
+            if (!mayResend) {
+                [[FHDiagLog shared] add:@"http" text:[NSString stringWithFormat:@"401 %@ %@: повтор небезопасного запроса запрещён",
+                                                      [method uppercaseString] ?: @"?", fullPath ?: @"?"]];
+                if (s.apiToken.length > 0 && ![s.apiToken isEqualToString:usedToken]) {
+                    completion(nil, resp.allHeaderFields, 401, attachBearer, [s sessionRefreshedError]);
+                    return;
+                }
+                NSString *u = nil, *p = nil;
+                if ([FHKeychain loadUsername:&u password:&p]) {
+                    [s apiLoginWithUsername:u password:p completion:^(FHLoginResult *res) {
+                        FHClient *s2 = weakSelf;
+                        if (!s2 || s2.authEpoch != epoch) {
+                            completion(nil, resp.allHeaderFields, 0, NO, FHError(NSURLErrorCancelled, @"Сессия изменена"));
+                            return;
+                        }
+                        if (res.outcome == FHLoginOutcomeSuccess) {
+                            completion(nil, resp.allHeaderFields, 401, NO, [s2 sessionRefreshedError]);
+                        } else if (res.outcome == FHLoginOutcomeRequires2FA) {
+                            if (s2.apiToken.length == 0 || [s2.apiToken isEqualToString:usedToken]) {
+                                [s2 resetSessionClearingCredentials:NO clearPending2FA:NO];
+                            }
+                            NSDictionary *ui = @{
+                                NSLocalizedDescriptionKey: @"Нужен вход в FogHub",
+                                FHRequires2FAErrorKey: @YES,
+                            };
+                            completion(nil, resp.allHeaderFields, 401, NO, [NSError errorWithDomain:FHErrorDomain code:401 userInfo:ui]);
+                        } else {
+                            if (res.error.code == 401 && (s2.apiToken.length == 0 || [s2.apiToken isEqualToString:usedToken])) {
+                                [s2 resetSessionClearingCredentials:YES clearPending2FA:YES];
+                            }
+                            completion(nil, resp.allHeaderFields, 401, NO, FHError(401, @"Нужен вход в FogHub"));
+                        }
+                    }];
+                    return;
+                }
+                [s resetSessionClearingCredentials:NO clearPending2FA:YES];
+                completion(nil, resp.allHeaderFields, 401, attachBearer, FHError(401, @"Нужен вход в FogHub"));
+                return;
+            }
+            // Если за время запроса токен уже обновился (например, через regenerate или параллельный login), повторяем с новым токеном.
+            if (s.apiToken.length > 0 && ![s.apiToken isEqualToString:usedToken]) {
+                if (![s resendIfSafeForMethod:method path:fullPath reason:@"токен обновился" block:^{
+                    [s apiFullPath:fullPath method:method query:query body:bodyDict authMode:authMode endpoint:endpoint retryOn401:NO completion:completion];
+                }]) {
+                    completion(nil, resp.allHeaderFields, 401, NO, [s sessionRefreshedError]);
+                }
+                return;
+            }
+            NSString *u = nil, *p = nil;
+            if ([FHKeychain loadUsername:&u password:&p]) {
+                [s apiLoginWithUsername:u password:p completion:^(FHLoginResult *res) {
+                    FHClient *s2 = weakSelf;
+                    if (!s2 || s2.authEpoch != epoch) {
+                        completion(nil, resp.allHeaderFields, 0, NO, FHError(NSURLErrorCancelled, @"Сессия изменена"));
+                        return;
+                    }
+                    if (res.outcome == FHLoginOutcomeSuccess) {
+                        if (![s2 resendIfSafeForMethod:method path:fullPath reason:@"вход по Keychain" block:^{
+                            [s2 apiFullPath:fullPath method:method query:query body:bodyDict authMode:authMode endpoint:endpoint retryOn401:NO completion:completion];
+                        }]) {
+                            completion(nil, resp.allHeaderFields, 401, NO, [s2 sessionRefreshedError]);
+                        }
+                    } else if (res.outcome == FHLoginOutcomeRequires2FA) {
+                        if (s2.apiToken.length == 0 || [s2.apiToken isEqualToString:usedToken]) {
+                            [s2 resetSessionClearingCredentials:NO clearPending2FA:NO];
+                        }
+                        if (authMode == FHApiAuthOptional) {
+                            if (![s2 resendIfSafeForMethod:method path:fullPath reason:@"2FA, без авторизации" block:^{
+                                [s2 apiFullPath:fullPath method:method query:query body:bodyDict authMode:FHApiAuthNone endpoint:endpoint retryOn401:NO completion:completion];
+                            }]) {
+                                completion(nil, resp.allHeaderFields, 401, NO, [s2 sessionRefreshedError]);
+                            }
+                            return;
+                        }
+                        NSDictionary *ui = @{
+                            NSLocalizedDescriptionKey: res.message ?: @"Сессия API истекла, требуется подтверждение 2FA",
+                            FHRequires2FAErrorKey: @YES,
+                        };
+                        completion(nil, resp.allHeaderFields, 401, NO, [NSError errorWithDomain:FHErrorDomain code:401 userInfo:ui]);
+                    } else {
+                        if (res.error.code == 401 && (s2.apiToken.length == 0 || [s2.apiToken isEqualToString:usedToken])) {
+                            [s2 resetSessionClearingCredentials:YES clearPending2FA:YES];
+                        }
+                        if (authMode == FHApiAuthOptional) {
+                            if (![s2 resendIfSafeForMethod:method path:fullPath reason:@"вход не удался, без авторизации" block:^{
+                                [s2 apiFullPath:fullPath method:method query:query body:bodyDict authMode:FHApiAuthNone endpoint:endpoint retryOn401:NO completion:completion];
+                            }]) {
+                                completion(nil, resp.allHeaderFields, 401, NO, [s2 sessionRefreshedError]);
+                            }
+                            return;
+                        }
+                        completion(nil, resp.allHeaderFields, 401, NO, res.error ?: FHError(401, @"Сессия API недействительна, войдите снова"));
+                    }
+                }];
+                return;
+            }
+            if (s.apiToken.length > 0 && ![s.apiToken isEqualToString:usedToken]) {
+                if (![s resendIfSafeForMethod:method path:fullPath reason:@"токен обновился" block:^{
+                    [s apiFullPath:fullPath method:method query:query body:bodyDict authMode:authMode endpoint:endpoint retryOn401:NO completion:completion];
+                }]) {
+                    completion(nil, resp.allHeaderFields, 401, NO, [s sessionRefreshedError]);
+                }
+                return;
+            }
+            [s resetSessionClearingCredentials:NO clearPending2FA:YES];
+            if (authMode == FHApiAuthOptional) {
+                if (![s resendIfSafeForMethod:method path:fullPath reason:@"нет сохранённого входа, без авторизации" block:^{
+                    [s apiFullPath:fullPath method:method query:query body:bodyDict authMode:FHApiAuthNone endpoint:endpoint retryOn401:NO completion:completion];
+                }]) {
+                    completion(nil, resp.allHeaderFields, 401, attachBearer, [s sessionRefreshedError]);
+                }
+                return;
+            }
+            completion(nil, resp.allHeaderFields, 401, attachBearer, [FHParser apiErrorFromStatus:401 data:data headers:resp.allHeaderFields domain:FHErrorDomain]);
+            return;
+        }
+
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            completion(nil, resp.allHeaderFields, resp.statusCode, attachBearer,
+                       [FHParser apiErrorFromStatus:resp.statusCode data:data headers:resp.allHeaderFields domain:FHErrorDomain]);
+            return;
+        }
+        id obj = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if (![obj isKindOfClass:[NSDictionary class]]) {
+            completion(nil, resp.allHeaderFields, resp.statusCode, attachBearer, FHError(resp.statusCode, @"Некорректный JSON-ответ от API"));
+            return;
+        }
+        if (endpoint != FHEndpointNone && ![FHSchema endpoint:endpoint acceptsJSON:(NSDictionary *)obj]) {
+            NSString *name = [FHSchema nameForEndpoint:endpoint];
+            [[FHDiagLog shared] add:@"http" text:[NSString stringWithFormat:@"%@ %@: ответ не соответствует схеме %@",
+                                                  [method uppercaseString] ?: @"?", fullPath ?: @"?", name]];
+            completion(nil, resp.allHeaderFields, resp.statusCode, attachBearer,
+                       FHError(resp.statusCode, [NSString stringWithFormat:@"Некорректный ответ FogHub (%@)", name]));
+            return;
+        }
+        completion((NSDictionary *)obj, resp.allHeaderFields, resp.statusCode, attachBearer, nil);
+    }];
+}
+
+/// Удобная обёртка для /gamer/user/*.
+- (void)apiMethod:(NSString *)method
+             path:(NSString *)subpath
+             body:(nullable NSDictionary *)bodyDict
+     requiresAuth:(BOOL)requiresAuth
+         endpoint:(FHEndpoint)endpoint
+       retryOn401:(BOOL)retryOn401
+       completion:(void (^)(NSDictionary * _Nullable json, NSInteger status, NSError * _Nullable err))completion {
+    NSString *fullPath = [FHApiBasePath stringByAppendingString:subpath];
+    [self apiFullPath:fullPath method:method query:nil body:bodyDict
+             authMode:(requiresAuth ? FHApiAuthRequired : FHApiAuthNone)
+             endpoint:endpoint
+           retryOn401:retryOn401
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        completion(json, status, err);
+    }];
+}
+
+/// GET для оставшихся HTML-страниц с авторизацией: при редиректе на /site/login один раз поднимает cookie-сессию сайта и повторяет запрос.
+- (void)authGetPath:(NSString *)path allowRedirect:(BOOL)allowRedirect query:(NSDictionary *)query completion:(FHResponseBlock)completion {
+    __weak FHClient *weakSelf = self;
+    NSUInteger epoch = self.authEpoch;
+    [self getPath:path query:query completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
+        FHClient *s = weakSelf;
+        if (!s) return;
+        if (s.authEpoch != epoch) {
+            completion(resp, body, data, FHError(NSURLErrorCancelled, @"Сессия изменена"));
+            return;
+        }
+        if (err || !resp) {
+            completion(resp, body, data, err ?: FHError(0, @"Нет связи с foghub.ru"));
+            return;
+        }
+        if ([FHClient isLoginRedirect:resp] || [FHParser isLoginPage:body]) {
+            s.webLoggedIn = NO;
+            if (s.webLoginBlockedBy2FA) {
+                completion(resp, body, data, FHError(403, @"Веб-сессия сайта требует подтверждения 2FA на сайте; основные функции работают по API"));
+                return;
+            }
+            [s ensureWebSessionWithCompletion:^(BOOL ok, NSString *msg) {
+                FHClient *s2 = weakSelf;
+                if (!s2 || s2.authEpoch != epoch) {
+                    completion(resp, body, data, FHError(NSURLErrorCancelled, @"Сессия изменена"));
+                    return;
+                }
+                if (!ok) {
+                    completion(resp, body, data, FHError(s2.webLoginBlockedBy2FA ? 403 : 401, msg ?: @"Нужен вход в FogHub"));
+                    return;
+                }
+                [s2 getPath:path query:query completion:^(NSHTTPURLResponse *r2, NSString *b2, NSData *d2, NSError *e2) {
+                    FHClient *s3 = weakSelf;
+                    if (!s3 || s3.authEpoch != epoch) {
+                        completion(r2, b2, d2, FHError(NSURLErrorCancelled, @"Сессия изменена"));
+                        return;
+                    }
+                    if (e2 || !r2) {
+                        completion(r2, b2, d2, e2 ?: FHError(0, @"Нет связи с foghub.ru"));
+                        return;
+                    }
+                    if ([FHClient isLoginRedirect:r2] || [FHParser isLoginPage:b2]) {
+                        s3.webLoggedIn = NO;
+                        completion(r2, b2, d2, FHError(401, @"Нужен вход в FogHub"));
+                        return;
+                    }
+                    BOOL okStatus = (r2.statusCode >= 200 && r2.statusCode < 300) || (allowRedirect && [FHClient isRedirect:r2]);
+                    if (!okStatus) {
+                        if (r2.statusCode == 401) s3.webLoggedIn = NO;
+                        completion(r2, b2, d2, [FHClient htmlHttpError:r2 body:b2]);
+                        return;
+                    }
+                    s3.webLoggedIn = YES;
+                    completion(r2, b2, d2, nil);
+                }];
+            }];
+            return;
+        }
+        BOOL okStatus = (resp.statusCode >= 200 && resp.statusCode < 300) || (allowRedirect && [FHClient isRedirect:resp]);
+        if (!okStatus) {
+            if (resp.statusCode == 401) s.webLoggedIn = NO;
+            completion(resp, body, data, [FHClient htmlHttpError:resp body:body]);
+            return;
+        }
+        s.webLoggedIn = YES;
+        completion(resp, body, data, nil);
+    }];
+}
+
+- (void)authGetPath:(NSString *)path query:(NSDictionary *)query completion:(FHResponseBlock)completion {
+    [self authGetPath:path allowRedirect:NO query:query completion:completion];
+}
+
+#pragma mark - Вспомогательные кэши регионов и обложек
+
+- (void)rememberRegionId:(nullable NSNumber *)regionId name:(nullable NSString *)name {
+    if (!regionId || regionId.integerValue <= 0 || name.length == 0) return;
+    if (!self.apiRegionNames[regionId]) {
+        self.apiRegionNames[regionId] = name;
+        [self rebuildRegions];
+    }
+}
+
+- (void)rebuildRegions {
+    NSMutableArray<FHRegion *> *merged = [NSMutableArray arrayWithArray:self.siteRegions ?: @[]];
+    NSMutableSet<NSNumber *> *seen = [NSMutableSet set];
+    for (FHRegion *r in merged) [seen addObject:@(r.regionId)];
+    NSArray<NSNumber *> *extraIds = [[self.apiRegionNames allKeys] sortedArrayUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        return [self.apiRegionNames[a] localizedCaseInsensitiveCompare:self.apiRegionNames[b]];
+    }];
+    for (NSNumber *rid in extraIds) {
+        if (![seen containsObject:rid]) {
+            [merged addObject:[FHRegion regionWithId:rid.integerValue name:self.apiRegionNames[rid]]];
+            [seen addObject:rid];
+        }
+    }
+    self.regions = merged;
+}
+
+- (void)applyCachedLogosToGames:(nullable NSArray<FHGame *> *)games {
+    for (FHGame *g in games) {
+        if (g.gameId <= 0) continue;
+        NSString *thumb = [g preferredThumbnailURL];
+        if (thumb.length) {
+            self.gameLogosById[@(g.gameId)] = thumb;
+            if (g.logoURL.length == 0) g.logoURL = thumb;
+        } else if (self.gameLogosById[@(g.gameId)].length) {
+            g.logoURL = self.gameLogosById[@(g.gameId)];
+        }
+    }
+}
+
+#pragma mark - Авторизация (API + веб-сессия сайта)
 
 - (void)clearCookies {
     NSHTTPCookieStorage *jar = self.session.configuration.HTTPCookieStorage;
     for (NSHTTPCookie *c in [jar.cookies copy]) [jar deleteCookie:c];
 }
 
+- (void)resetSessionClearingCredentials:(BOOL)clearCreds clearPending2FA:(BOOL)clear2FA {
+    if (clearCreds) [FHKeychain clear];
+    else [FHKeychain clearApiToken];
+    [self clearCookies];
+    [self.moonlight removeAllObjects];
+    @synchronized (self) {
+        [self.playInfoByPc removeAllObjects];
+        [self.pendingBookingByPc removeAllObjects];
+        [self.sessionStartContextById removeAllObjects];
+    }
+    self.apiToken = nil;
+    self.currentUser = nil;
+    self.notificationsSettings = nil;
+    self.lastBalance = nil;
+    self.webLoggedIn = NO;
+    self.webLoginBlockedBy2FA = NO;
+    if (clear2FA) {
+        self.pendingTwoFactorToken = nil;
+        self.pendingTwoFactorMessage = nil;
+        self.pendingUsername = nil;
+        self.pendingPassword = nil;
+    }
+}
+
+- (void)applyAuthenticatedUser:(nullable FHUser *)user token:(NSString *)token
+                      username:(nullable NSString *)username password:(nullable NSString *)password
+                syncWebSession:(BOOL)syncWeb {
+    self.apiToken = token;
+    [FHDiagLog addSecret:token];
+    [FHKeychain saveApiToken:token];
+    if (username.length && password.length) {
+        [FHKeychain saveUsername:username password:password];
+    }
+    self.pendingTwoFactorToken = nil;
+    self.pendingTwoFactorMessage = nil;
+    self.pendingUsername = nil;
+    self.pendingPassword = nil;
+    if (syncWeb) {
+        [self clearCookies];
+        self.webLoggedIn = NO;
+        self.webLoginBlockedBy2FA = NO;
+    }
+    if (user) {
+        self.currentUser = user;
+        self.lastBalance = [user formattedBalanceRub];
+        [self rememberRegionId:user.region name:user.regionName];
+    }
+}
+
+- (FHLoginResult *)parseLoginResponse:(NSDictionary *)json
+                             username:(nullable NSString *)username
+                             password:(nullable NSString *)password
+                       syncWebSession:(BOOL)syncWeb {
+    FHLoginResult *res = [FHLoginResult new];
+    BOOL needs2fa = FHJsonBool(json[@"requires_2fa"]) || [json[@"result"] isEqual:@"2fa_required"];
+    NSString *twoFactorToken = [json[@"two_factor_token"] isKindOfClass:[NSString class]] ? json[@"two_factor_token"] : nil;
+    if (needs2fa || twoFactorToken.length > 0) {
+        res.outcome = FHLoginOutcomeRequires2FA;
+        res.twoFactorToken = twoFactorToken;
+        id expRaw = json[@"expires_in"];
+        res.expiresIn = ([expRaw isKindOfClass:[NSNumber class]] || [expRaw isKindOfClass:[NSString class]]) ? [expRaw integerValue] : 300;
+        res.message = [json[@"message"] isKindOfClass:[NSString class]] ? json[@"message"] : @"Код подтверждения отправлен в Telegram или VK.";
+        if (twoFactorToken.length) [FHDiagLog addSecret:twoFactorToken];
+        self.pendingTwoFactorToken = twoFactorToken;
+        self.pendingTwoFactorMessage = res.message;
+        if (username.length) self.pendingUsername = username;
+        if (password.length) self.pendingPassword = password;
+        return res;
+    }
+
+    NSString *token = [json[@"token"] isKindOfClass:[NSString class]] ? json[@"token"] : nil;
+    FHUser *user = [json[@"user"] isKindOfClass:[NSDictionary class]] ? [FHUser fromDictionary:json[@"user"]] : nil;
+    if (token.length == 0) {
+        res.outcome = FHLoginOutcomeError;
+        res.error = FHError(500, @"API не вернул токен авторизации");
+        return res;
+    }
+    res.outcome = FHLoginOutcomeSuccess;
+    res.token = token;
+    res.tokenType = [json[@"token_type"] isKindOfClass:[NSString class]] ? json[@"token_type"] : @"Bearer";
+    res.user = user;
+    res.registered = FHJsonBool(json[@"registered"]);
+    res.message = [json[@"message"] isKindOfClass:[NSString class]] ? json[@"message"] : nil;
+    [self applyAuthenticatedUser:user token:token username:username password:password syncWebSession:syncWeb];
+    return res;
+}
+
+- (void)apiLoginWithUsername:(NSString *)username password:(NSString *)password
+                  completion:(void (^)(FHLoginResult *))completion {
+    NSString *uStr = username ?: @"";
+    NSString *pStr = password ?: @"";
+    NSString *key = [NSString stringWithFormat:@"%lu:%@\n%lu:%@",
+                     (unsigned long)uStr.length, uStr, (unsigned long)pStr.length, pStr];
+    if (self.apiLoginRunning && [self.apiLoginKey isEqualToString:key]) {
+        if (completion) [self.apiLoginWaiters addObject:[completion copy]];
+        return;
+    }
+    BOOL isLeader = !self.apiLoginRunning;
+    if (isLeader) {
+        self.apiLoginRunning = YES;
+        self.apiLoginKey = key;
+        if (completion) [self.apiLoginWaiters addObject:[completion copy]];
+    }
+    NSUInteger epoch = self.authEpoch;
+    __weak FHClient *weakSelf = self;
+    [self apiMethod:@"POST" path:@"/login" body:@{@"login": username ?: @"", @"password": password ?: @""}
+       requiresAuth:NO endpoint:FHEndpointLogin retryOn401:NO completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (s.authEpoch != epoch) {
+            if (!isLeader && completion) {
+                FHLoginResult *r = [FHLoginResult new];
+                r.outcome = FHLoginOutcomeError;
+                r.error = FHError(NSURLErrorCancelled, @"Сессия изменена");
+                completion(r);
+            }
+            return;
+        }
+        FHLoginResult *res;
+        if (err || !json) {
+            res = [FHLoginResult new];
+            res.outcome = FHLoginOutcomeError;
+            res.error = err ?: FHError(status, @"Вход не удался");
+        } else {
+            res = [s parseLoginResponse:json username:username password:password syncWebSession:YES];
+        }
+        if (isLeader) {
+            s.apiLoginRunning = NO;
+            s.apiLoginKey = nil;
+            NSArray *waiters = [s.apiLoginWaiters copy];
+            [s.apiLoginWaiters removeAllObjects];
+            for (void (^w)(FHLoginResult *) in waiters) w(res);
+        } else if (completion) {
+            completion(res);
+        }
+    }];
+}
+
+- (void)complete2FALoginWithToken:(NSString *)twoFactorToken code:(NSString *)code
+                       completion:(void (^)(FHLoginResult *))completion {
+    __weak FHClient *weakSelf = self;
+    NSUInteger epoch = self.authEpoch;
+    NSString *u = self.pendingUsername;
+    NSString *p = self.pendingPassword;
+    [self apiMethod:@"POST" path:@"/login-2fa" body:@{@"two_factor_token": twoFactorToken ?: @"", @"code": code ?: @""}
+       requiresAuth:NO endpoint:FHEndpointLogin2FA retryOn401:NO completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (s.authEpoch != epoch) {
+            FHLoginResult *r = [FHLoginResult new];
+            r.outcome = FHLoginOutcomeError;
+            r.error = FHError(NSURLErrorCancelled, @"Сессия изменена");
+            completion(r);
+            return;
+        }
+        if (err || !json) {
+            if (status == 429) {
+                s.pendingTwoFactorToken = nil;
+                s.pendingTwoFactorMessage = nil;
+            }
+            FHLoginResult *r = [FHLoginResult new];
+            r.outcome = FHLoginOutcomeError;
+            r.error = err ?: FHError(status, @"Код подтверждения не подошёл");
+            completion(r);
+            return;
+        }
+        if (!u.length || !p.length) {
+            NSString *ku = nil, *kp = nil;
+            if ([FHKeychain loadUsername:&ku password:&kp]) {
+                FHLoginResult *r = [s parseLoginResponse:json username:ku password:kp syncWebSession:YES];
+                completion(r);
+                return;
+            }
+        }
+        completion([s parseLoginResponse:json username:u password:p syncWebSession:YES]);
+    }];
+}
+
+- (void)registerWithLogin:(NSString *)login password:(NSString *)password align:(BOOL)align
+                 referral:(NSString *)referral region:(NSNumber *)region
+               completion:(void (^)(FHLoginResult *))completion {
+    NSMutableDictionary *body = [@{
+        @"login": login ?: @"",
+        @"password": password ?: @"",
+        @"align": align ? @YES : @NO,
+    } mutableCopy];
+    if (referral.length) body[@"referral"] = referral;
+    if (region) body[@"region"] = region;
+    NSUInteger epoch = self.authEpoch;
+    __weak FHClient *weakSelf = self;
+    [self apiMethod:@"POST" path:@"/register" body:body requiresAuth:NO endpoint:FHEndpointRegister retryOn401:NO
+         completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (s.authEpoch != epoch) {
+            FHLoginResult *r = [FHLoginResult new];
+            r.outcome = FHLoginOutcomeError;
+            r.error = FHError(NSURLErrorCancelled, @"Сессия изменена");
+            completion(r);
+            return;
+        }
+        if (err || !json) {
+            FHLoginResult *r = [FHLoginResult new];
+            r.outcome = FHLoginOutcomeError;
+            r.error = err ?: FHError(status, @"Регистрация не удалась");
+            completion(r);
+            return;
+        }
+        completion([s parseLoginResponse:json username:login password:password syncWebSession:YES]);
+    }];
+}
+
+- (void)restorePasswordForLogin:(NSString *)login completion:(void (^)(BOOL, NSString *))completion {
+    [self apiMethod:@"POST" path:@"/restore" body:@{@"login": login ?: @""} requiresAuth:NO endpoint:FHEndpointRestore retryOn401:NO
+         completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        if (err || !json) {
+            completion(NO, err.localizedDescription ?: @"Не удалось запросить восстановление пароля");
+            return;
+        }
+        NSString *msg = [json[@"message"] isKindOfClass:[NSString class]] ? json[@"message"]
+            : @"Сообщение с ссылкой на восстановление пароля отправлено в Telegram или VK.";
+        completion(YES, msg);
+    }];
+}
+
+- (void)changePasswordWithToken:(NSString *)token newPassword:(NSString *)password
+                     completion:(void (^)(BOOL, NSString *))completion {
+    [self apiMethod:@"POST" path:@"/change-password" body:@{@"token": token ?: @"", @"password": password ?: @""}
+       requiresAuth:NO endpoint:FHEndpointChangePassword retryOn401:NO completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        if (err || !json) {
+            completion(NO, err.localizedDescription ?: @"Не удалось сменить пароль");
+            return;
+        }
+        NSString *msg = [json[@"message"] isKindOfClass:[NSString class]] ? json[@"message"] : @"Пароль успешно изменён.";
+        completion(YES, msg);
+    }];
+}
+
 - (void)loginWithUsername:(NSString *)username password:(NSString *)password
                completion:(void (^)(BOOL, NSString *))completion {
-    [self performLogin:username password:password completion:^(BOOL ok, NSString *msg) {
-        if (ok && ![FHKeychain saveUsername:username password:password]) {
-            msg = @"Вход выполнен, но Keychain не сохранил данные";
+    [self apiLoginWithUsername:username password:password completion:^(FHLoginResult *res) {
+        if (res.outcome == FHLoginOutcomeSuccess) {
+            completion(YES, nil);
+        } else if (res.outcome == FHLoginOutcomeRequires2FA) {
+            completion(NO, res.message ?: @"Требуется код подтверждения 2FA");
+        } else {
+            completion(NO, res.error.localizedDescription ?: @"Вход не удался");
         }
-        completion(ok, msg);
     }];
 }
 
 - (void)loginFromKeychain:(void (^)(BOOL, NSString *))completion {
+    if (self.apiToken.length > 0 || [FHKeychain hasApiToken]) {
+        [self fetchMe:^(FHUser *user, NSError *err) {
+            if (!user) {
+                completion(NO, err.localizedDescription ?: @"Нужен вход в FogHub");
+                return;
+            }
+            completion(YES, nil);
+        }];
+        return;
+    }
     NSString *u = nil, *p = nil;
     if (![FHKeychain loadUsername:&u password:&p]) {
         completion(NO, @"Нужен вход в FogHub");
         return;
     }
-    [self performLogin:u password:p completion:completion];
+    [self loginWithUsername:u password:p completion:completion];
 }
 
-- (void)performLogin:(NSString *)username password:(NSString *)password completion:(void (^)(BOOL, NSString *))completion {
-    [self.loginWaiters addObject:[completion copy]];
-    if (self.loginRunning) return;
-    self.loginRunning = YES;
+- (void)ensureWebSessionWithCompletion:(void (^)(BOOL, NSString *))completion {
+    if (self.webLoginBlockedBy2FA) {
+        if (completion) completion(NO, @"Веб-сессия сайта требует подтверждения 2FA");
+        return;
+    }
+    NSString *u = nil, *p = nil;
+    if (![FHKeychain loadUsername:&u password:&p]) {
+        if (completion) completion(NO, @"Нет сохранённых данных входа для веб-сессии сайта");
+        return;
+    }
+    if (completion) [self.webLoginWaiters addObject:[completion copy]];
+    if (self.webLoginRunning) return;
+    self.webLoginRunning = YES;
+    NSUInteger epoch = self.authEpoch;
     __weak FHClient *weakSelf = self;
     void (^finish)(BOOL, NSString *) = ^(BOOL ok, NSString *msg) {
-        FHClient *s = weakSelf; if (!s) return;
-        s.loggedIn = ok;
-        s.loginRunning = NO;
-        NSArray *waiters = [s.loginWaiters copy];
-        [s.loginWaiters removeAllObjects];
+        FHClient *s = weakSelf;
+        if (!s || s.authEpoch != epoch) return;
+        s.webLoggedIn = ok;
+        s.webLoginRunning = NO;
+        NSArray *waiters = [s.webLoginWaiters copy];
+        [s.webLoginWaiters removeAllObjects];
         for (void (^w)(BOOL, NSString *) in waiters) w(ok, msg);
     };
     [self getPath:@"/site/login" query:nil completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
+        FHClient *s = weakSelf;
+        if (!s || s.authEpoch != epoch) return;
         if (err || !resp) { finish(NO, err.localizedDescription ?: @"Нет связи с foghub.ru"); return; }
-        if ([FHClient isRedirect:resp]) { finish(YES, nil); return; }  // Уже авторизован по cookie _identity
+        if ([FHClient isRedirect:resp]) {
+            NSString *loc = [FHClient location:resp].lowercaseString;
+            if ([loc containsString:@"2fa"] || [loc containsString:@"two-factor"]) {
+                s.webLoginBlockedBy2FA = YES;
+                finish(NO, @"Веб-сессия сайта требует 2FA");
+                return;
+            }
+            finish(YES, nil);
+            return;
+        }
+        if (resp.statusCode < 200 || resp.statusCode >= 300) {
+            finish(NO, [NSString stringWithFormat:@"Ошибка сайта при входе (HTTP %ld)", (long)resp.statusCode]);
+            return;
+        }
         NSString *csrf = [FHParser csrfToken:body];
         if (!csrf) { finish(NO, @"На странице входа нет CSRF-токена"); return; }
-        [weakSelf postPath:@"/site/login" query:nil form:@[
+        [s postPath:@"/site/login" query:nil form:@[
             @[@"_csrf", csrf],
-            @[@"LoginForm[username]", username],
-            @[@"LoginForm[password]", password],
+            @[@"LoginForm[username]", u],
+            @[@"LoginForm[password]", p],
             @[@"LoginForm[rememberMe]", @"1"],
         ] completion:^(NSHTTPURLResponse *r2, NSString *b2, NSData *d2, NSError *e2) {
+            FHClient *s2 = weakSelf;
+            if (!s2 || s2.authEpoch != epoch) return;
             if (e2 || !r2) { finish(NO, e2.localizedDescription ?: @"Нет связи с foghub.ru"); return; }
-            BOOL ok = [FHClient isRedirect:r2] && [[FHClient location:r2] rangeOfString:@"login"].location == NSNotFound;
-            finish(ok, ok ? nil : @"Неверный логин или пароль");
+            NSString *loc = [FHClient location:r2].lowercaseString;
+            if ([FHClient isRedirect:r2]) {
+                if ([loc containsString:@"2fa"] || [loc containsString:@"two-factor"]) {
+                    s2.webLoginBlockedBy2FA = YES;
+                    finish(NO, @"Веб-сессия сайта требует 2FA; API вход активен");
+                    return;
+                }
+                BOOL ok = [loc rangeOfString:@"login"].location == NSNotFound;
+                finish(ok, ok ? nil : @"Не удалось открыть веб-сессию сайта");
+                return;
+            }
+            if (r2.statusCode < 200 || r2.statusCode >= 300) {
+                finish(NO, [NSString stringWithFormat:@"Ошибка сайта при входе (HTTP %ld)", (long)r2.statusCode]);
+                return;
+            }
+            NSString *low = (b2 ?: @"").lowercaseString;
+            if ([low containsString:@"2fa"] || [low containsString:@"код подтверждения"]) {
+                s2.webLoginBlockedBy2FA = YES;
+                finish(NO, @"Веб-сессия сайта требует 2FA; API вход активен");
+                return;
+            }
+            finish(NO, @"Неверный логин или пароль для сайта");
         }];
     }];
 }
 
 - (void)logout {
-    [FHKeychain clear];
-    [self clearCookies];
-    [self.moonlight removeAllObjects];
-    self.loggedIn = NO;
-    self.lastBalance = nil;
-}
-
-#pragma mark - Запросы без списаний
-
-- (void)fetchList:(FHListMode)mode page:(NSInteger)page search:(NSString *)search
-       completion:(void (^)(NSArray<FHPc *> *, BOOL, NSError *))completion {
-    NSMutableDictionary *q = [@{@"mode": [@(mode) stringValue], @"page": [@(MAX(page, 1)) stringValue], @"per-page": @"24"} mutableCopy];
-    if (search.length) q[@"PcSearch[name]"] = search;
-    FHResponseBlock done = ^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err || !resp) { completion(nil, NO, err ?: FHError(0, @"Нет ответа")); return; }
-        if (resp.statusCode != 200) { completion(nil, NO, FHError(resp.statusCode, [NSString stringWithFormat:@"HTTP %ld", (long)resp.statusCode])); return; }
-        NSString *bal = [FHParser balanceFromPage:body]; if (bal) self.lastBalance = bal;
-        completion([FHParser parseCards:body], [FHParser hasNextPage:body currentPage:MAX(page, 1)], nil);
-    };
-    if (mode == FHListModeFavorites) [self authGetPath:@"/pc/list" query:q completion:done];
-    else [self getPath:@"/pc/list" query:q completion:done];
-}
-
-- (void)fetchPc:(NSInteger)pcId completion:(void (^)(FHPc *, NSError *))completion {
-    [self fetchPreview:pcId completion:^(FHPc *pc, NSArray<FHGame *> *games, NSError *error) {
-        completion(pc, error);
+    self.authEpoch += 1;
+    [self.session getAllTasksWithCompletionHandler:^(NSArray<__kindof NSURLSessionTask *> *tasks) {
+        for (NSURLSessionTask *t in tasks) [t cancel];
     }];
-}
+    self.webLoginRunning = NO;
+    NSArray *webWaiters = [self.webLoginWaiters copy];
+    [self.webLoginWaiters removeAllObjects];
+    for (void (^w)(BOOL, NSString *) in webWaiters) w(NO, @"Выполнен выход из аккаунта");
 
-- (void)fetchPreview:(NSInteger)pcId completion:(void (^)(FHPc *, NSArray<FHGame *> *, NSError *))completion {
-    [self getPath:@"/pc/preview" query:@{@"id": [@(pcId) stringValue]} completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err || !resp) { completion(nil, nil, err ?: FHError(0, @"Нет ответа")); return; }
-        FHPc *pc = [FHParser parsePc:body pcId:pcId];
-        NSString *addr = [FHParser moonlightAddressFromPreview:body];
-        if (addr) self.previewMoonlight[@(pcId)] = addr;
-        NSArray<FHGame *> *games = [FHParser parsePcGames:body];
-        if (games.count) self.pcGames[@(pcId)] = games;
-        completion(pc, games, pc ? nil : FHError(404, @"ПК не найден на странице"));
-    }];
-}
-
-- (NSString *)previewMoonlightAddress:(NSInteger)pcId { return self.previewMoonlight[@(pcId)]; }
-
-- (NSString *)bestMoonlightAddress:(NSInteger)pcId {
-    NSString *a = self.moonlight[@(pcId)];
-    if (a) {
-        NSRange r = [a rangeOfString:@"://"];
-        return r.location == NSNotFound ? a : [a substringFromIndex:NSMaxRange(r)];
+    self.apiLoginRunning = NO;
+    self.apiLoginKey = nil;
+    NSArray *apiWaiters = [self.apiLoginWaiters copy];
+    [self.apiLoginWaiters removeAllObjects];
+    for (void (^w)(FHLoginResult *) in apiWaiters) {
+        FHLoginResult *r = [FHLoginResult new];
+        r.outcome = FHLoginOutcomeError;
+        r.error = FHError(NSURLErrorCancelled, @"Выполнен выход из аккаунта");
+        w(r);
     }
-    return self.previewMoonlight[@(pcId)];
+
+    self.regenerateTokenRunning = NO;
+    NSArray *regenWaiters = [self.regenerateTokenWaiters copy];
+    [self.regenerateTokenWaiters removeAllObjects];
+    for (void (^w)(FHLoginResult *) in regenWaiters) {
+        FHLoginResult *r = [FHLoginResult new];
+        r.outcome = FHLoginOutcomeError;
+        r.error = FHError(NSURLErrorCancelled, @"Выполнен выход из аккаунта");
+        w(r);
+    }
+
+    [self resetSessionClearingCredentials:YES clearPending2FA:YES];
+    self.lastRateLimit = nil;
 }
 
-- (NSArray<FHGame *> *)cachedGamesForPc:(NSInteger)pcId { return self.pcGames[@(pcId)]; }
+#pragma mark - Профиль, настройки, уведомления и токен (API /gamer/user/*)
 
-- (void)searchGames:(NSString *)query page:(NSInteger)page completion:(void (^)(NSArray<FHGame *> *, BOOL, NSError *))completion {
-    NSMutableDictionary *q = [@{@"page": [@(MAX(page, 1)) stringValue], @"per-page": @"24"} mutableCopy];
-    if (query.length) q[@"GameSearch[name]"] = query;
-    [self getPath:@"/game/list" query:q completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err || !resp) { completion(nil, NO, err ?: FHError(0, @"Нет ответа")); return; }
-        if (resp.statusCode != 200) { completion(nil, NO, FHError(resp.statusCode, [NSString stringWithFormat:@"HTTP %ld", (long)resp.statusCode])); return; }
-        completion([FHParser parseGameCards:body], [FHParser hasNextPage:body currentPage:MAX(page, 1)], nil);
+- (void)fetchMe:(void (^)(FHUser *, NSError *))completion {
+    __weak FHClient *weakSelf = self;
+    [self apiMethod:@"GET" path:@"/me" body:nil requiresAuth:YES endpoint:FHEndpointMe retryOn401:YES
+         completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !json) { completion(nil, err); return; }
+        FHUser *u = [FHUser fromDictionary:json[@"user"]];
+        if (!u) { completion(nil, FHError(500, @"Профиль пользователя не найден в ответе API")); return; }
+        s.currentUser = u;
+        s.lastBalance = [u formattedBalanceRub];
+        [s rememberRegionId:u.region name:u.regionName];
+        completion(u, nil);
     }];
 }
 
-- (void)fetchPcsForGame:(NSInteger)gameId mode:(FHListMode)mode page:(NSInteger)page search:(NSString *)search
-             completion:(void (^)(NSArray<FHPc *> *, BOOL, NSError *))completion {
-    NSMutableDictionary *q = [@{@"id": [@(gameId) stringValue], @"mode": [@(mode) stringValue],
-                                @"page": [@(MAX(page, 1)) stringValue], @"per-page": @"24"} mutableCopy];
-    if (search.length) q[@"PcSearch[name]"] = search;
-    FHResponseBlock done = ^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err || !resp) { completion(nil, NO, err ?: FHError(0, @"Нет ответа")); return; }
-        if (resp.statusCode != 200) { completion(nil, NO, FHError(resp.statusCode, [NSString stringWithFormat:@"HTTP %ld", (long)resp.statusCode])); return; }
-        completion([FHParser parseCards:body], [FHParser hasNextPage:body currentPage:MAX(page, 1)], nil);
-    };
-    if (mode == FHListModeFavorites) [self authGetPath:@"/game/preview" query:q completion:done];
-    else [self getPath:@"/game/preview" query:q completion:done];
+- (void)updateUserFields:(NSDictionary *)fields completion:(void (^)(FHUser *, NSError *))completion {
+    __weak FHClient *weakSelf = self;
+    NSString *newPassword = [fields[@"password"] isKindOfClass:[NSString class]] ? fields[@"password"] : nil;
+    [self apiMethod:@"PATCH" path:@"/update" body:fields ?: @{} requiresAuth:YES endpoint:FHEndpointUpdate retryOn401:YES
+         completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !json) { completion(nil, err); return; }
+        FHUser *u = [FHUser fromDictionary:json[@"user"]];
+        if (u) {
+            s.currentUser = u;
+            s.lastBalance = [u formattedBalanceRub];
+            [s rememberRegionId:u.region name:u.regionName];
+        }
+        if (newPassword.length) {
+            NSString *ku = nil, *kp = nil;
+            [FHKeychain loadUsername:&ku password:&kp];
+            NSString *loginToSave = ku.length ? ku : u.login;
+            if (loginToSave.length) {
+                [FHKeychain saveUsername:loginToSave password:newPassword];
+                [s clearCookies];
+                s.webLoggedIn = NO;
+                s.webLoginBlockedBy2FA = NO;
+            }
+        }
+        completion(u, u ? nil : FHError(500, @"API не вернул обновлённый профиль"));
+    }];
 }
 
-- (void)activeSessionForPc:(NSInteger)pcId completion:(void (^)(FHSession *, NSError *))completion {
-    [self fetchSessions:^(NSArray<FHSession *> *sessions, NSError *error) {
-        if (error) { completion(nil, error); return; }
-        for (FHSession *s in sessions) {
-            if (s.active && (pcId == 0 || s.pcId == pcId)) { completion(s, nil); return; }
+- (void)fetchNotifications:(void (^)(FHNotificationsSettings *, NSError *))completion {
+    __weak FHClient *weakSelf = self;
+    [self apiMethod:@"GET" path:@"/notifications" body:nil requiresAuth:YES endpoint:FHEndpointNotifications retryOn401:YES
+         completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !json) { completion(nil, err); return; }
+        FHNotificationsSettings *n = [FHNotificationsSettings fromDictionary:json[@"notifications"]];
+        if (!n) { completion(nil, FHError(500, @"Настройки уведомлений не найдены в ответе API")); return; }
+        s.notificationsSettings = n;
+        completion(n, nil);
+    }];
+}
+
+- (void)updateNotificationsFields:(NSDictionary *)fields
+                       completion:(void (^)(FHNotificationsSettings *, NSError *))completion {
+    __weak FHClient *weakSelf = self;
+    [self apiMethod:@"PATCH" path:@"/notifications" body:fields ?: @{} requiresAuth:YES endpoint:FHEndpointUpdateNotifications retryOn401:YES
+         completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !json) { completion(nil, err); return; }
+        FHNotificationsSettings *n = [FHNotificationsSettings fromDictionary:json[@"notifications"]];
+        if (n) s.notificationsSettings = n;
+        completion(n, n ? nil : FHError(500, @"API не вернул настройки уведомлений"));
+    }];
+}
+
+- (void)regenerateApiTokenWithCompletion:(void (^)(FHLoginResult *))completion {
+    if (completion) [self.regenerateTokenWaiters addObject:[completion copy]];
+    if (self.regenerateTokenRunning) return;
+    self.regenerateTokenRunning = YES;
+    NSUInteger epoch = self.authEpoch;
+    __weak FHClient *weakSelf = self;
+    [self apiMethod:@"POST" path:@"/regenerate-api-token" body:nil requiresAuth:YES endpoint:FHEndpointRegenerateApiToken retryOn401:YES
+         completion:^(NSDictionary *json, NSInteger status, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (s.authEpoch != epoch) return;
+        s.regenerateTokenRunning = NO;
+        FHLoginResult *res;
+        if (err || !json) {
+            res = [FHLoginResult new];
+            res.outcome = FHLoginOutcomeError;
+            res.error = err ?: FHError(status, @"Не удалось перевыпустить токен");
+        } else {
+            // Не перезаписываем сохранённые логин/пароль и не пересинхронизируем cookie: обновляем только Bearer-токен в Keychain.
+            res = [s parseLoginResponse:json username:nil password:nil syncWebSession:NO];
         }
-        completion(nil, nil);
+        NSArray *waiters = [s.regenerateTokenWaiters copy];
+        [s.regenerateTokenWaiters removeAllObjects];
+        for (void (^w)(FHLoginResult *) in waiters) w(res);
     }];
 }
 
 - (void)fetchBalance:(void (^)(NSString *, NSError *))completion {
-    [self authGetPath:@"/user/balance" query:nil completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err) { completion(nil, err); return; }
-        NSString *b = [FHParser balanceFromJSON:data] ?: [FHParser balanceFromPage:body];
-        if (b) self.lastBalance = b;
-        completion(b, b ? nil : FHError(0, @"Баланс не найден"));
-    }];
-}
-
-- (void)fetchSessions:(void (^)(NSArray<FHSession *> *, NSError *))completion {
-    [self authGetPath:@"/session/list" query:nil completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err) { completion(nil, err); return; }
-        NSString *bal = [FHParser balanceFromPage:body]; if (bal) self.lastBalance = bal;
-        if (![FHParser isSessionListPage:body]) {   // Нераспознанную страницу нельзя считать пустым списком сессий
-            completion(nil, FHError(502, [NSString stringWithFormat:@"Список сессий не распознан (HTTP %ld, «%@»)",
-                                          (long)resp.statusCode, [FHParser pageTitle:body] ?: @"без заголовка"]));
+    [self fetchMe:^(FHUser *user, NSError *err) {
+        if (err || !user) {
+            completion(nil, err ?: FHError(0, @"Баланс не найден"));
             return;
         }
-        completion([FHParser parseSessions:body], nil);
+        completion([user formattedBalanceRub], nil);
     }];
 }
 
-- (void)fetchRateLinks:(void (^)(NSArray<FHRateLink *> *, NSError *))completion {
-    [self authGetPath:@"/" query:nil completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err) { completion(nil, err); return; }
-        completion([FHParser rateLinks:body], nil);
-    }];
-}
+#pragma mark - Общий разбор пагинации API (_meta / _links / X-Pagination-*)
 
-- (void)fetchPlayForm:(NSInteger)pcId completion:(void (^)(NSString *address, NSString *csrf, NSError *err))completion {
-    [self authGetPath:@"/pc/play" query:@{@"id": [@(pcId) stringValue]} completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err) { completion(nil, nil, err); return; }
-        NSString *addr = [FHParser moonlightURL:body];
-        NSString *csrf = [FHParser csrfToken:body];
-        if (addr) self.moonlight[@(pcId)] = addr;
-        if (!addr || !csrf) { completion(addr, csrf, FHError(409, [FHClient playFormProblem:resp body:body])); return; }
-        completion(addr, csrf, nil);
-    }];
-}
-
-/// Объясняет, почему GET /pc/play не вернул форму брони.
-+ (NSString *)playFormProblem:(NSHTTPURLResponse *)resp body:(NSString *)body {
-    NSMutableString *s = [NSMutableString stringWithString:@"Форма брони не пришла: "];
-    NSString *loc = [FHClient location:resp];
-    if ([FHClient isRedirect:resp]) {
-        [s appendFormat:@"сайт перенаправил (HTTP %ld) на %@", (long)resp.statusCode, loc.length ? loc : @"?"];
-        if ([FHParser playSucceeded:loc]) [s appendString:@". Похоже, на этом ПК уже идёт ваша сессия"];
-        else if ([loc containsString:@"/pc/preview"] || [loc containsString:@"/pc/list"]) [s appendString:@". Обычно так бывает, если ПК занят или FH на нём недоступен"];
-    } else {
-        [s appendFormat:@"HTTP %ld, страница «%@»", (long)resp.statusCode, [FHParser pageTitle:body] ?: @"без заголовка"];
-        FHPlayForm *f = [FHParser parsePlayForm:body ?: @""];
-        if (f.resume) [s appendString:@". Это вариант «Продолжить» (вы уже играли на этом ПК): в нём нет адреса и PIN"];
++ (void)parsePaginationFromJSON:(NSDictionary *)json
+                        headers:(nullable NSDictionary *)headers
+                    defaultPage:(NSInteger)defaultPage
+                 defaultPerPage:(NSInteger)defaultPerPage
+                      itemCount:(NSUInteger)itemCount
+                     totalCount:(NSInteger *)outTotalCount
+                      pageCount:(NSInteger *)outPageCount
+                    currentPage:(NSInteger *)outCurrentPage
+                        perPage:(NSInteger *)outPerPage
+                        hasMore:(BOOL *)outHasMore {
+    NSInteger totalCount = -1;
+    NSInteger pageCount = 0;
+    NSInteger currentPage = MAX(defaultPage, 1);
+    NSInteger perPage = MAX(defaultPerPage, 1);
+    [FHParser parsePaginationHeaders:headers totalCount:&totalCount pageCount:&pageCount currentPage:&currentPage perPage:&perPage];
+    NSDictionary *meta = [json[@"_meta"] isKindOfClass:[NSDictionary class]] ? json[@"_meta"] : nil;
+    if (meta) {
+        FHMetaInt(meta, @"totalCount", &totalCount);
+        FHMetaInt(meta, @"pageCount", &pageCount);
+        FHMetaInt(meta, @"currentPage", &currentPage);
+        FHMetaInt(meta, @"perPage", &perPage);
     }
-    NSArray *msgs = [FHParser siteMessages:body];
-    if (msgs.count) [s appendFormat:@". Сайт: «%@»", [msgs componentsJoinedByString:@"»; «"]];
-    return s;
+    NSDictionary *links = [json[@"_links"] isKindOfClass:[NSDictionary class]] ? json[@"_links"] : nil;
+    BOOL hasNextLink = [links[@"next"] isKindOfClass:[NSDictionary class]] || ([links[@"next"] isKindOfClass:[NSString class]] && [links[@"next"] length] > 0);
+    BOOL hasMore = hasNextLink || (pageCount > 0 ? currentPage < pageCount : (itemCount >= (NSUInteger)MAX(perPage, 1)));
+    if (outTotalCount) *outTotalCount = totalCount;
+    if (outPageCount) *outPageCount = pageCount;
+    if (outCurrentPage) *outCurrentPage = currentPage;
+    if (outPerPage) *outPerPage = perPage;
+    if (outHasMore) *outHasMore = hasMore;
+}
+
+#pragma mark - ПК, карточка и избранное (API /gamer/pc*)
+
+- (void)fetchList:(FHListMode)mode
+             page:(NSInteger)page
+           search:(NSString *)search
+         regionId:(NSNumber *)regionId
+           gameId:(NSNumber *)gameId
+      expandGames:(BOOL)expandGames
+       completion:(void (^)(FHPcListPage *, NSError *))completion {
+    NSInteger reqPage = MAX(page, 1);
+    NSMutableDictionary<NSString *, NSString *> *q = [@{
+        @"mode": [@(mode) stringValue],
+        @"page": [@(reqPage) stringValue],
+        @"per-page": @"24",
+    } mutableCopy];
+    if (search.length) q[@"name"] = search;
+    if (regionId && regionId.integerValue > 0) q[@"region"] = [regionId stringValue];
+    if (gameId && gameId.integerValue > 0) q[@"gameId"] = [gameId stringValue];
+    if (expandGames) q[@"expand"] = @"games";
+
+    FHApiAuthMode authMode = (mode == FHListModeFavorites) ? FHApiAuthRequired : FHApiAuthOptional;
+    FHEndpoint endpoint = (mode == FHListModeFavorites) ? FHEndpointFavoritePcs : FHEndpointPcs;
+    __weak FHClient *weakSelf = self;
+    [self apiFullPath:FHApiPcBasePath method:@"GET" query:q body:nil authMode:authMode endpoint:endpoint retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !json) { completion(nil, err); return; }
+
+        FHPcListPage *result = [FHPcListPage new];
+        NSMutableArray<FHPc *> *pcs = [NSMutableArray array];
+        id rawItems = json[@"items"];
+        if ([rawItems isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)rawItems) {
+                FHPc *pc = [FHPc fromDictionary:item];
+                if (!pc || pc.pcId <= 0) continue;
+                [s rememberRegionId:pc.region name:pc.regionName];
+                if (pc.games) {
+                    [s applyCachedLogosToGames:pc.games];
+                    s.pcGames[@(pc.pcId)] = pc.games;
+                }
+                [pcs addObject:pc];
+            }
+        }
+        result.items = pcs;
+
+        NSInteger totalCount = -1, pageCount = 0, currentPage = reqPage, perPage = 24;
+        BOOL hasMore = NO;
+        [FHClient parsePaginationFromJSON:json headers:headers defaultPage:reqPage defaultPerPage:24 itemCount:pcs.count
+                               totalCount:&totalCount pageCount:&pageCount currentPage:&currentPage perPage:&perPage hasMore:&hasMore];
+        result.totalCount = totalCount;
+        result.pageCount = pageCount;
+        result.currentPage = currentPage;
+        result.perPage = perPage;
+        result.hasMore = hasMore;
+        completion(result, nil);
+    }];
+}
+
+- (void)fetchPcView:(NSInteger)pcId
+        expandGames:(BOOL)expandGames
+         completion:(void (^)(FHPc *, NSError *))completion {
+    NSMutableDictionary<NSString *, NSString *> *q = [@{@"id": [@(pcId) stringValue]} mutableCopy];
+    if (expandGames) q[@"expand"] = @"games";
+    __weak FHClient *weakSelf = self;
+    [self apiFullPath:[FHApiPcBasePath stringByAppendingString:@"/view"] method:@"GET" query:q body:nil
+             authMode:FHApiAuthOptional endpoint:FHEndpointPc retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !json) { completion(nil, err); return; }
+        FHPc *pc = [FHPc fromDictionary:json[@"pc"]];
+        if (!pc) { completion(nil, FHError(404, @"ПК не найден в ответе API")); return; }
+        [pc applyViewResponse:json withAuth:usedAuth];
+        [s rememberRegionId:pc.region name:pc.regionName];
+        if (pc.games) {
+            [s applyCachedLogosToGames:pc.games];
+            s.pcGames[@(pcId)] = pc.games;
+        }
+        completion(pc, nil);
+    }];
+}
+
+- (void)fetchPc:(NSInteger)pcId completion:(void (^)(FHPc *, NSError *))completion {
+    [self fetchPcView:pcId expandGames:NO completion:completion];
+}
+
+- (void)setFavoritePc:(NSInteger)pcId
+               remove:(BOOL)remove
+              comment:(NSString *)comment
+           completion:(void (^)(FHFavoriteResult *, NSError *))completion {
+    NSMutableDictionary *body = [@{
+        @"id": @(pcId),
+        @"remove": remove ? @YES : @NO,
+    } mutableCopy];
+    if (!remove && comment != nil) {
+        body[@"comment"] = FHTruncateString(comment, 200);
+    }
+    [self apiFullPath:[FHApiPcBasePath stringByAppendingString:@"/favorite"] method:@"POST" query:nil body:body
+             authMode:FHApiAuthRequired endpoint:FHEndpointSetPcFavorite retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        if (err || !json) { completion(nil, err); return; }
+        FHFavoriteResult *res = [FHFavoriteResult fromDictionary:json];
+        completion(res, res ? nil : FHError(500, @"Некорректный ответ избранного"));
+    }];
+}
+
+#pragma mark - Каталог игр (API /gamer/game*)
+
+- (void)fetchGamesWithMode:(NSInteger)mode
+                      name:(nullable NSString *)name
+                      page:(NSInteger)page
+                   perPage:(NSInteger)perPage
+                completion:(void (^)(FHGameListPage * _Nullable pageResult, NSError * _Nullable error))completion {
+    NSInteger reqPage = MAX(page, 1);
+    NSInteger reqPerPage = MAX(1, MIN(100, perPage > 0 ? perPage : 24));
+    NSMutableDictionary<NSString *, NSString *> *q = [@{
+        @"mode": [@(mode) stringValue],
+        @"page": [@(reqPage) stringValue],
+        @"per-page": [@(reqPerPage) stringValue],
+    } mutableCopy];
+    NSString *trimmedName = [name stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmedName.length > 0) q[@"name"] = trimmedName;
+
+    FHApiAuthMode authMode = (mode == FHGameListModeFavorites) ? FHApiAuthRequired : FHApiAuthOptional;
+    __weak FHClient *weakSelf = self;
+    [self apiFullPath:FHApiGameBasePath method:@"GET" query:q body:nil authMode:authMode endpoint:FHEndpointGames retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        FHClient *s = weakSelf;
+        if (err || !json) { completion(nil, err); return; }
+
+        FHGameListPage *result = [FHGameListPage new];
+        NSMutableArray<FHGame *> *games = [NSMutableArray array];
+        id rawItems = json[@"items"];
+        if ([rawItems isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)rawItems) {
+                FHGame *g = [FHGame fromDictionary:item];
+                if (!g || g.gameId <= 0) continue;
+                [games addObject:g];
+            }
+        }
+        if (s) [s applyCachedLogosToGames:games];
+        result.items = games;
+
+        NSInteger totalCount = -1, pageCount = 0, currentPage = reqPage, perPageVal = reqPerPage;
+        BOOL hasMore = NO;
+        [FHClient parsePaginationFromJSON:json headers:headers defaultPage:reqPage defaultPerPage:reqPerPage itemCount:games.count
+                               totalCount:&totalCount pageCount:&pageCount currentPage:&currentPage perPage:&perPageVal hasMore:&hasMore];
+        result.totalCount = totalCount;
+        result.pageCount = pageCount;
+        result.currentPage = currentPage;
+        result.perPage = perPageVal;
+        result.hasMore = hasMore;
+        completion(result, nil);
+    }];
+}
+
+- (void)searchGamesQuery:(NSString *)query
+                    page:(NSInteger)page
+              completion:(void (^)(NSArray<FHGame *> * _Nullable games, BOOL hasMore, NSError * _Nullable error))completion {
+    NSMutableDictionary<NSString *, NSString *> *q = [@{@"q": query ?: @""} mutableCopy];
+    if (page > 1) q[@"page"] = [@(page) stringValue];
+
+    __weak FHClient *weakSelf = self;
+    [self apiFullPath:[FHApiGameBasePath stringByAppendingString:@"/search"] method:@"GET" query:q body:nil
+             authMode:FHApiAuthOptional endpoint:FHEndpointGameSearch retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        FHClient *s = weakSelf;
+        if (err || !json) { completion(nil, NO, err); return; }
+
+        NSMutableArray<FHGame *> *games = [NSMutableArray array];
+        id rawItems = json[@"items"];
+        if ([rawItems isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)rawItems) {
+                FHGame *g = [FHGame fromDictionary:item];
+                if (!g || g.gameId <= 0) continue;
+                [games addObject:g];
+            }
+        }
+        if (s) [s applyCachedLogosToGames:games];
+        NSDictionary *pag = [json[@"pagination"] isKindOfClass:[NSDictionary class]] ? json[@"pagination"] : nil;
+        BOOL hasMore = FHJsonBool(pag[@"more"]);
+        completion(games, hasMore, nil);
+    }];
+}
+
+- (void)fetchGameView:(NSInteger)gameId
+           completion:(void (^)(FHGame * _Nullable game, NSError * _Nullable error))completion {
+    NSDictionary<NSString *, NSString *> *q = @{@"id": [@(gameId) stringValue]};
+    __weak FHClient *weakSelf = self;
+    [self apiFullPath:[FHApiGameBasePath stringByAppendingString:@"/view"] method:@"GET" query:q body:nil
+             authMode:FHApiAuthOptional endpoint:FHEndpointGame retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        FHClient *s = weakSelf;
+        if (err || !json) { completion(nil, err); return; }
+        FHGame *game = [FHGame fromDictionary:json[@"game"]];
+        if (!game) { completion(nil, FHError(404, @"Игра не найдена в ответе API")); return; }
+        if (s) [s applyCachedLogosToGames:@[game]];
+        completion(game, nil);
+    }];
+}
+
+- (void)searchGames:(nullable NSString *)query
+               page:(NSInteger)page
+         completion:(void (^)(NSArray<FHGame *> * _Nullable games, BOOL hasMore, NSError * _Nullable error))completion {
+    NSString *trimmed = [query stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    if (trimmed.length >= 3) {
+        [self searchGamesQuery:trimmed page:page completion:completion];
+        return;
+    }
+    [self fetchGamesWithMode:FHGameListModeAll
+                        name:(trimmed.length ? trimmed : nil)
+                        page:page
+                     perPage:24
+                  completion:^(FHGameListPage *pageResult, NSError *error) {
+        completion(pageResult.items, pageResult.hasMore, error);
+    }];
+}
+
+#pragma mark - Параметры запуска, бронь и активная сессия (API /gamer/pc/play*)
+
+- (void)applyExistingStartContextToSession:(nullable FHSession *)ses {
+    if (!ses || ses.sessionId <= 0) return;
+    @synchronized (self) {
+        FHSessionStartContext *ctx = self.sessionStartContextById[@(ses.sessionId)];
+        if (!ctx) return;
+        ses.bonusMinutesAtStart = ctx.bonusMinutesAtStart;
+        if (ses.priceKopecks <= 0 && ctx.priceKopecks > 0) ses.priceKopecks = ctx.priceKopecks;
+        if (ses.priceInsecureKopecks == nil && ctx.priceInsecureKopecks != nil) ses.priceInsecureKopecks = ctx.priceInsecureKopecks;
+    }
+}
+
+- (void)recordAndApplyStartContextForSession:(nullable FHSession *)ses pc:(nullable FHPc *)pc fallbackPcId:(NSInteger)fallbackPcId {
+    if (!ses || ses.sessionId <= 0) return;
+    NSInteger resolvedPcId = ses.pcId > 0 ? ses.pcId : (pc.pcId > 0 ? pc.pcId : fallbackPcId);
+    @synchronized (self) {
+        FHSessionStartContext *ctx = self.sessionStartContextById[@(ses.sessionId)];
+        FHPendingBookingContext *pending = (resolvedPcId > 0) ? self.pendingBookingByPc[@(resolvedPcId)] : nil;
+        BOOL pendingFresh = (pending != nil && [[NSDate date] timeIntervalSinceDate:pending.createdAt] <= 20.0 * 60.0);
+
+        if (ses.useBonus && (ctx != nil || pendingFresh)) {
+            if (!ctx) {
+                ctx = [FHSessionStartContext new];
+                ctx.bonusMinutesAtStart = pending.bonusMinutesAtStart;
+                ctx.localStartDate = [NSDate date];
+                ctx.priceKopecks = pending.priceKopecks;
+                ctx.priceInsecureKopecks = pending.priceInsecureKopecks;
+                self.sessionStartContextById[@(ses.sessionId)] = ctx;
+            }
+            if (pc && pc.priceKopecks > 0) ctx.priceKopecks = pc.priceKopecks;
+            else if (ctx.priceKopecks <= 0 && ses.priceKopecks > 0) ctx.priceKopecks = ses.priceKopecks;
+
+            if (pc && pc.priceInsecureKopecks != nil) ctx.priceInsecureKopecks = pc.priceInsecureKopecks;
+            else if (ctx.priceInsecureKopecks == nil && ses.priceInsecureKopecks != nil) ctx.priceInsecureKopecks = ses.priceInsecureKopecks;
+
+            ses.bonusMinutesAtStart = ctx.bonusMinutesAtStart;
+            if (ses.priceKopecks <= 0 && ctx.priceKopecks > 0) ses.priceKopecks = ctx.priceKopecks;
+            if (ses.priceInsecureKopecks == nil && ctx.priceInsecureKopecks != nil) ses.priceInsecureKopecks = ctx.priceInsecureKopecks;
+        } else if (ctx != nil) {
+            ses.bonusMinutesAtStart = ctx.bonusMinutesAtStart;
+            if (ses.priceKopecks <= 0 && ctx.priceKopecks > 0) ses.priceKopecks = ctx.priceKopecks;
+            if (ses.priceInsecureKopecks == nil && ctx.priceInsecureKopecks != nil) ses.priceInsecureKopecks = ctx.priceInsecureKopecks;
+        }
+
+        if (pending && resolvedPcId > 0) {
+            [self.pendingBookingByPc removeObjectForKey:@(resolvedPcId)];
+        }
+    }
+}
+
+- (void)fetchPlayInfoForPc:(NSInteger)pcId
+                    gameId:(NSNumber *)gameId
+                    resume:(BOOL)resume
+                completion:(void (^)(FHPlayInfo *, NSError *))completion {
+    NSMutableDictionary<NSString *, NSString *> *q = [@{
+        @"id": [@(pcId) stringValue],
+        @"resume": resume ? @"1" : @"0",
+    } mutableCopy];
+    if (gameId && gameId.integerValue > 0) q[@"gameId"] = [gameId stringValue];
+    __weak FHClient *weakSelf = self;
+    [self apiFullPath:[FHApiPcBasePath stringByAppendingString:@"/play"] method:@"GET" query:q body:nil
+             authMode:FHApiAuthRequired endpoint:FHEndpointPlayInfo retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !json) { completion(nil, err); return; }
+        FHPlayInfo *info = [FHPlayInfo fromDictionary:json];
+        if (!info) { completion(nil, FHError(500, @"Некорректный ответ параметров запуска")); return; }
+        if (pcId > 0) {
+            @synchronized (s) {
+                FHCachedPlayInfoEntry *entry = [FHCachedPlayInfoEntry new];
+                entry.info = info;
+                entry.fetchedAt = [NSDate date];
+                s.playInfoByPc[@(pcId)] = entry;
+            }
+        }
+        if (FHHasNumericValue(json[@"balance"])) s.lastBalance = [FHUser formatBalanceKopecks:info.balanceKopecks];
+        if (info.pc) [s rememberRegionId:info.pc.region name:info.pc.regionName];
+        if (info.urlMoonlight.length > 0) [s rememberMoonlightAddress:info.urlMoonlight forPc:pcId];
+        [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"GET /gamer/pc/play?id=%ld&resume=%@: resume=%@, requires_pin=%@, price=%lld, balance=%@, bonus_minutes=%ld, allow_insecure=%@, insecure=%@, url_moonlight=%@",
+                                              (long)pcId, resume ? @"1" : @"0",
+                                              info.resume ? @"true" : @"false",
+                                              info.requiresPin ? @"true" : @"false",
+                                              info.priceKopecks,
+                                              FHHasNumericValue(json[@"balance"]) ? @"есть" : @"нет",
+                                              (long)info.bonusMinutes,
+                                              info.allowInsecure ? @"true" : @"false",
+                                              info.insecure ? @"true" : @"false",
+                                              info.urlMoonlight.length > 0 ? @"есть" : @"нет"]];
+        completion(info, nil);
+    }];
+}
+
+- (void)playPc:(NSInteger)pcId
+        gameId:(NSNumber *)gameId
+        resume:(BOOL)resume
+           pin:(NSString *)pin
+      useBonus:(BOOL)useBonus
+      insecure:(BOOL)insecure
+    completion:(void (^)(FHPlaySuccess *, NSInteger, NSError *))completion {
+    NSString *trimmedPin = [pin stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    if (trimmedPin.length > 0) [FHDiagLog addSecret:trimmedPin];
+
+    FHPendingBookingContext *createdPending = nil;
+    if (pcId > 0) {
+        @synchronized (self) {
+            if (useBonus) {
+                FHCachedPlayInfoEntry *entry = self.playInfoByPc[@(pcId)];
+                if (entry && [[NSDate date] timeIntervalSinceDate:entry.fetchedAt] <= 20.0 * 60.0) {
+                    createdPending = [FHPendingBookingContext new];
+                    createdPending.bonusMinutesAtStart = entry.info.bonusMinutes;
+                    createdPending.priceKopecks = entry.info.priceKopecks > 0 ? entry.info.priceKopecks : entry.info.pc.priceKopecks;
+                    createdPending.priceInsecureKopecks = entry.info.pc.priceInsecureKopecks;
+                    createdPending.createdAt = [NSDate date];
+                    self.pendingBookingByPc[@(pcId)] = createdPending;
+                } else {
+                    [self.pendingBookingByPc removeObjectForKey:@(pcId)];
+                }
+            } else {
+                [self.pendingBookingByPc removeObjectForKey:@(pcId)];
+            }
+        }
+    }
+
+    NSMutableDictionary *body = [@{
+        @"id": @(pcId),
+        @"resume": resume ? @YES : @NO,
+        @"use_bonus": useBonus ? @YES : @NO,
+        @"insecure": insecure ? @YES : @NO,
+    } mutableCopy];
+    if (gameId && gameId.integerValue > 0) body[@"gameId"] = @(gameId.integerValue);
+    if (!resume && trimmedPin.length > 0) body[@"pin"] = trimmedPin;
+
+    [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"POST /gamer/pc/play id=%ld resume=%@ pin=%@ use_bonus=%@ insecure=%@",
+                                          (long)pcId, resume ? @"true" : @"false",
+                                          (!resume && trimmedPin.length) ? [NSString stringWithFormat:@"<%lu симв.>", (unsigned long)trimmedPin.length] : @"нет",
+                                          useBonus ? @"true" : @"false", insecure ? @"true" : @"false"]];
+
+    __weak FHClient *weakSelf = self;
+    [self apiFullPath:[FHApiPcBasePath stringByAppendingString:@"/play"] method:@"POST" query:nil body:body
+             authMode:FHApiAuthRequired endpoint:FHEndpointPlay retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !json) {
+            if (createdPending && status >= 400 && status < 500) {
+                @synchronized (s) {
+                    if (s.pendingBookingByPc[@(pcId)] == createdPending) {
+                        [s.pendingBookingByPc removeObjectForKey:@(pcId)];
+                    }
+                }
+            }
+            [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"POST /gamer/pc/play ошибка HTTP %ld: %@", (long)status, err.localizedDescription ?: @"?"]];
+            completion(nil, status, err);
+            return;
+        }
+        FHPlaySuccess *ps = [FHPlaySuccess fromDictionary:json];
+        if (!ps) {
+            completion(nil, status, FHError(500, @"API вернул некорректный ответ запуска сессии"));
+            return;
+        }
+        if (ps.pc) [s rememberRegionId:ps.pc.region name:ps.pc.regionName];
+        if (ps.session.sessionId > 0) {
+            [s recordAndApplyStartContextForSession:ps.session pc:ps.pc fallbackPcId:pcId];
+        }
+        [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"POST /gamer/pc/play успех: session=%ld, with_resume=%@, date_start=%@",
+                                              (long)ps.session.sessionId, ps.withResume ? @"true" : @"false", ps.session.dateStart ?: @"-"]];
+        completion(ps, status, nil);
+    }];
+}
+
+- (void)fetchPlaySuccessForPc:(NSInteger)pcId
+                   withResume:(BOOL)withResume
+                   completion:(void (^)(FHPlaySuccess *, NSInteger, NSError *))completion {
+    NSDictionary<NSString *, NSString *> *q = @{
+        @"id": [@(pcId) stringValue],
+        @"withResume": withResume ? @"1" : @"0",
+    };
+    __weak FHClient *weakSelf = self;
+    [self apiFullPath:[FHApiPcBasePath stringByAppendingString:@"/play-success"] method:@"GET" query:q body:nil
+             authMode:FHApiAuthRequired endpoint:FHEndpointPlaySuccess retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger status, BOOL usedAuth, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !json) { completion(nil, status, err); return; }
+        FHPlaySuccess *ps = [FHPlaySuccess fromDictionary:json];
+        if (ps.pc) [s rememberRegionId:ps.pc.region name:ps.pc.regionName];
+        if (ps.session.sessionId > 0) {
+            [s recordAndApplyStartContextForSession:ps.session pc:ps.pc fallbackPcId:pcId];
+        }
+        completion(ps, status, ps ? nil : FHError(500, @"Некорректный ответ play-success"));
+    }];
+}
+
+#pragma mark - Парсеры разделов, где в API ещё есть пробелы
+
+- (void)fetchRegionsWithCompletion:(void (^)(NSArray<FHRegion *> *, NSError *))completion {
+    if (self.siteRegions.count > 0) {
+        [self rebuildRegions];
+        completion(self.regions, nil);
+        return;
+    }
+    __weak FHClient *weakSelf = self;
+    // Парсер /pc/list <select id="pcsearch-region"> нужен, пока в API нет отдельного справочника регионов:
+    // в GET /gamer/pc видны только регионы текущих онлайн-ПК (неполный словарь).
+    [self getPath:@"/pc/list" query:@{@"mode": @"0", @"page": @"1", @"per-page": @"24"} completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !resp || resp.statusCode < 200 || resp.statusCode >= 300) {
+            [s rebuildRegions];
+            completion(s.regions ?: @[], err ?: (resp ? [FHClient htmlHttpError:resp body:body] : FHError(0, @"Нет ответа")));
+            return;
+        }
+        NSArray<FHRegion *> *regs = [FHParser parseRegions:body];
+        if (regs.count) s.siteRegions = [regs mutableCopy];
+        [s rebuildRegions];
+        completion(s.regions ?: @[], nil);
+    }];
+}
+
+- (void)fetchPreviewExtras:(NSInteger)pcId
+                completion:(void (^)(BOOL playStation, NSString * _Nullable moonlightAddress, NSError * _Nullable error))completion {
+    __weak FHClient *weakSelf = self;
+    // Парсер /pc/preview остался только ради флага PS5 и адреса measureAverage (для живого TCP-пинга
+    // и fallback, если url_moonlight пуст); обложки и список игр теперь приходят из GET /gamer/pc/view?expand=games.
+    [self getPath:@"/pc/preview" query:@{@"id": [@(pcId) stringValue]} completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        if (err || !resp || resp.statusCode < 200 || resp.statusCode >= 300) {
+            completion(NO, nil, err ?: (resp ? [FHClient htmlHttpError:resp body:body] : FHError(0, @"Нет ответа")));
+            return;
+        }
+        BOOL ps5 = [FHParser hasPlayStation:body];
+        NSString *addr = [FHParser moonlightAddressFromPreview:body];
+        if (addr) s.previewMoonlight[@(pcId)] = addr;
+        completion(ps5, addr, nil);
+    }];
+}
+
+- (void)rememberMoonlightAddress:(nullable NSString *)address forPc:(NSInteger)pcId {
+    if (pcId <= 0 || address.length == 0) return;
+    NSString *clean = [address stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([[clean lowercaseString] hasPrefix:@"foghub://"]) {
+        clean = [clean substringFromIndex:@"foghub://".length];
+    }
+    if (clean.length > 0) {
+        @synchronized (self) {
+            self.moonlight[@(pcId)] = clean;
+        }
+    }
 }
 
 - (void)fetchMoonlightAddress:(NSInteger)pcId completion:(void (^)(NSString *, NSError *))completion {
-    [self fetchPlayForm:pcId completion:^(NSString *address, NSString *csrf, NSError *err) {
-        completion(address, address ? nil : err);
+    __weak FHClient *weakSelf = self;
+    // Крайний резервный парсер GET /pc/play?id=N&resume=0 (без отправки формы), если пусты и url_moonlight, и /pc/preview.
+    [self authGetPath:@"/pc/play" query:@{@"id": [@(pcId) stringValue], @"resume": @"0"}
+           completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
+        if (err) { completion(nil, err); return; }
+        NSString *addr = [FHParser moonlightURL:body ?: @""];
+        if (addr.length == 0) {
+            completion(nil, FHError(409, @"Адрес Moonlight не найден на странице ПК"));
+            return;
+        }
+        FHClient *s = weakSelf;
+        [s rememberMoonlightAddress:addr forPc:pcId];
+        completion([s cachedMoonlightAddress:pcId] ?: addr, nil);
+    }];
+}
+
+- (void)resolveMoonlightAddressForPc:(NSInteger)pcId completion:(void (^)(NSString *, NSError *))completion {
+    NSString *known = [self bestMoonlightAddress:pcId];
+    if (known.length) {
+        FHDeliverCompletion(^{ completion(known, nil); });
+        return;
+    }
+    __weak FHClient *weakSelf = self;
+    [self fetchPreviewExtras:pcId completion:^(BOOL ps5, NSString *addr, NSError *err) {
+        FHClient *s = weakSelf; if (!s) return;
+        NSString *best = [s bestMoonlightAddress:pcId] ?: addr;
+        if (best.length) {
+            completion(best, nil);
+            return;
+        }
+        if (s.hasStoredAuth && !s.webLoginBlockedBy2FA) {
+            [s fetchMoonlightAddress:pcId completion:completion];
+            return;
+        }
+        completion(nil, err ?: FHError(404, @"Не удалось определить адрес Moonlight для ПК"));
     }];
 }
 
 - (NSString *)cachedMoonlightAddress:(NSInteger)pcId {
-    return self.moonlight[@(pcId)];
+    @synchronized (self) { return self.moonlight[@(pcId)]; }
+}
+- (NSString *)previewMoonlightAddress:(NSInteger)pcId {
+    @synchronized (self) { return self.previewMoonlight[@(pcId)]; }
 }
 
-#pragma mark - Платные действия и сессии
+- (NSString *)bestMoonlightAddress:(NSInteger)pcId {
+    @synchronized (self) {
+        NSString *a = self.moonlight[@(pcId)];
+        if (a.length) {
+            NSRange r = [a rangeOfString:@"://"];
+            return r.location == NSNotFound ? a : [a substringFromIndex:NSMaxRange(r)];
+        }
+        return self.previewMoonlight[@(pcId)];
+    }
+}
 
-- (void)bookPc:(NSInteger)pcId pin:(NSString *)pin completion:(void (^)(BOOL, NSString *))completion {
+- (NSArray<FHGame *> *)cachedGamesForPc:(NSInteger)pcId {
+    @synchronized (self) { return self.pcGames[@(pcId)]; }
+}
+- (NSString *)cachedLogoForGameId:(NSInteger)gameId {
+    @synchronized (self) { return self.gameLogosById[@(gameId)]; }
+}
+
+- (nullable FHPlayInfo *)cachedPlayInfoForPc:(NSInteger)pcId {
+    if (pcId <= 0) return nil;
+    @synchronized (self) {
+        return self.playInfoByPc[@(pcId)].info;
+    }
+}
+
+- (BOOL)cachedStartContextForSessionId:(NSInteger)sessionId
+                          bonusMinutes:(nullable NSInteger *)outBonusMinutes
+                             startDate:(NSDate * _Nullable * _Nullable)outStartDate
+                          priceKopecks:(nullable int64_t *)outPrice
+                  priceInsecureKopecks:(NSNumber * _Nullable * _Nullable)outInsecurePrice {
+    if (sessionId <= 0) return NO;
+    @synchronized (self) {
+        FHSessionStartContext *ctx = self.sessionStartContextById[@(sessionId)];
+        if (!ctx) return NO;
+        if (outBonusMinutes) *outBonusMinutes = ctx.bonusMinutesAtStart;
+        if (outStartDate) *outStartDate = ctx.localStartDate;
+        if (outPrice) *outPrice = ctx.priceKopecks;
+        if (outInsecurePrice) *outInsecurePrice = ctx.priceInsecureKopecks;
+        return YES;
+    }
+}
+
+#pragma mark - Сессии и отзывы (API /gamer/pc/play-success и /gamer/session*)
+
+- (void)fetchSessionsWithStatus:(nullable NSNumber *)status
+                           pcId:(nullable NSNumber *)pcId
+                         gameId:(nullable NSNumber *)gameId
+                      dateStart:(nullable NSString *)dateStart
+                        dateEnd:(nullable NSString *)dateEnd
+                           page:(NSInteger)page
+                        perPage:(NSInteger)perPage
+                   expandReview:(BOOL)expandReview
+                     completion:(void (^)(FHSessionListPage * _Nullable pageResult, NSError * _Nullable error))completion {
+    NSInteger reqPage = MAX(page, 1);
+    NSInteger reqPerPage = MAX(1, MIN(100, perPage > 0 ? perPage : 24));
+    NSMutableDictionary<NSString *, NSString *> *q = [@{
+        @"page": [@(reqPage) stringValue],
+        @"per-page": [@(reqPerPage) stringValue],
+    } mutableCopy];
+    if (status) q[@"status"] = [@(status.integerValue) stringValue];
+    if (pcId && pcId.integerValue > 0) q[@"pc_id"] = [pcId stringValue];
+    if (gameId && gameId.integerValue > 0) q[@"game_id"] = [gameId stringValue];
+    if (dateStart.length > 0) q[@"date_start"] = dateStart;
+    if (dateEnd.length > 0) q[@"date_end"] = dateEnd;
+    if (expandReview) q[@"expand"] = @"review";
+
     __weak FHClient *weakSelf = self;
-    // Сначала читаем свежие _csrf и moonlight_url без брони, затем отправляем один POST.
-    // Если сайт открыл «Продолжить» (без поля PIN), запрашиваем обычную форму по ссылке "&resume=0".
-    void (^post)(FHPlayForm *) = ^(FHPlayForm *form) {
-        [weakSelf submitPlayForm:form pcId:pcId pin:pin useBonus:NO completion:^(FHBookingResult *r) {
-            NSString *address = form.moonlightURL ?: @"";
-            if (r.outcome == FHBookingOutcomeBooked) { completion(YES, address); return; }
-            [weakSelf checkSessionForPc:pcId attempts:3 interval:2.5 completion:^(FHSessionCheck check, FHSession *session, NSString *note) {
-                if (check == FHSessionCheckActive) { completion(YES, address); return; }
-                completion(NO, [NSString stringWithFormat:@"%@\n%@", [r summary], note]);
-            }];
-        }];
-    };
-    [self fetchPlayFormInfo:pcId resumeOff:NO completion:^(FHPlayForm *form, NSError *err) {
-        if (form.hasPin && form.csrf) { post(form); return; }
-        if (!form.resume) { completion(NO, err.localizedDescription ?: @"Форма игры недоступна"); return; }
-        [weakSelf fetchPlayFormInfo:pcId resumeOff:YES completion:^(FHPlayForm *f2, NSError *e2) {
-            if (f2.hasPin && f2.csrf) { post(f2); return; }
-            completion(NO, e2.localizedDescription ?: @"Сайт не дал форму с PIN");
-        }];
+    [self apiFullPath:FHApiSessionBasePath method:@"GET" query:q body:nil
+             authMode:FHApiAuthRequired endpoint:FHEndpointSessions retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger statusCode, BOOL usedAuth, NSError *err) {
+        FHClient *s = weakSelf;
+        if (err || !json) { completion(nil, err); return; }
+
+        FHSessionListPage *result = [FHSessionListPage new];
+        NSMutableArray<FHSession *> *sessions = [NSMutableArray array];
+        id rawItems = json[@"items"];
+        if ([rawItems isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)rawItems) {
+                FHSession *ses = [FHSession fromDictionary:item];
+                if (!ses || ses.sessionId <= 0) continue;
+                [s applyExistingStartContextToSession:ses];
+                [sessions addObject:ses];
+            }
+        }
+        result.items = sessions;
+
+        NSInteger totalCount = -1, pageCount = 0, currentPage = reqPage, perPageVal = reqPerPage;
+        BOOL hasMore = NO;
+        [FHClient parsePaginationFromJSON:json headers:headers defaultPage:reqPage defaultPerPage:reqPerPage itemCount:sessions.count
+                               totalCount:&totalCount pageCount:&pageCount currentPage:&currentPage perPage:&perPageVal hasMore:&hasMore];
+        result.totalCount = totalCount;
+        result.pageCount = pageCount;
+        result.currentPage = currentPage;
+        result.perPage = perPageVal;
+        result.hasMore = hasMore;
+        completion(result, nil);
     }];
 }
 
-- (void)fetchPlayFormInfo:(NSInteger)pcId resumeOff:(BOOL)resumeOff completion:(void (^)(FHPlayForm *, NSError *))completion {
-    NSMutableDictionary *q = [@{@"id": [@(pcId) stringValue]} mutableCopy];
-    if (resumeOff) q[@"resume"] = @"0";
-    [self authGetPath:@"/pc/play" query:q completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err) { completion(nil, err); return; }
-        FHPlayForm *form = [FHParser parsePlayForm:body ?: @""];
-        if (form.moonlightURL) self.moonlight[@(pcId)] = form.moonlightURL;
-        NSString *variant = !form ? @"формы нет" : form.resume ? @"форма «Продолжить» (Pc[resume]=1, без PIN)"
-                          : form.hasPin ? @"обычная форма (moonlight_url + PIN)" : @"неизвестный вариант формы";
-        NSString *bonus = form.bonusOffered ? [NSString stringWithFormat:@"бонус: сайт предлагает «%@»", form.bonusLabel ?: @"использовать"] : @"бонус: выбора нет";
-        [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"GET /pc/play?id=%ld%@: %@; поля: %@; %@%@", (long)pcId,
-                                              resumeOff ? @"&resume=0" : @"", variant,
-                                              [form.fieldNames componentsJoinedByString:@", "] ?: @"-", bonus,
-                                              form.resumeOffPath ? @"; есть ссылка «подключите его снова» (&resume=0)" : @""]];
-        if (!form || !form.csrf || (!form.resume && !form.hasPin) || (form.hasPin && !form.moonlightURL)) {
-            completion(form, FHError(409, [FHClient playFormProblem:resp body:body]));
+- (void)fetchSessionView:(NSInteger)sessionId
+            expandReview:(BOOL)expandReview
+              completion:(void (^)(FHSession * _Nullable session, NSError * _Nullable error))completion {
+    NSMutableDictionary<NSString *, NSString *> *q = [@{@"id": [@(sessionId) stringValue]} mutableCopy];
+    if (expandReview) q[@"expand"] = @"review";
+    __weak FHClient *weakSelf = self;
+    [self apiFullPath:[FHApiSessionBasePath stringByAppendingString:@"/view"] method:@"GET" query:q body:nil
+             authMode:FHApiAuthRequired endpoint:FHEndpointSession retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger statusCode, BOOL usedAuth, NSError *err) {
+        if (err || !json) { completion(nil, err); return; }
+        FHSession *ses = [FHSession fromDictionary:json[@"session"]];
+        if (ses) [weakSelf applyExistingStartContextToSession:ses];
+        completion(ses, ses ? nil : FHError(404, @"Сессия не найдена в ответе API"));
+    }];
+}
+
+- (void)closeSessionWithResult:(NSInteger)sessionId
+                    completion:(void (^)(FHSession * _Nullable session, BOOL ok, NSString * _Nullable message))completion {
+    [[FHDiagLog shared] add:@"session" text:[NSString stringWithFormat:@"POST /gamer/session/close id=%ld", (long)sessionId]];
+    [self apiFullPath:[FHApiSessionBasePath stringByAppendingString:@"/close"] method:@"POST" query:nil
+                 body:@{@"id": @(sessionId)}
+             authMode:FHApiAuthRequired endpoint:FHEndpointCloseSession retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger statusCode, BOOL usedAuth, NSError *err) {
+        if (err || !json) {
+            if (completion) completion(nil, NO, err.localizedDescription ?: @"Не удалось завершить сессию");
             return;
         }
-        completion(form, nil);
+        FHSession *ses = [FHSession fromDictionary:json[@"session"]];
+        NSString *msg = [json[@"message"] isKindOfClass:[NSString class]] ? json[@"message"] : nil;
+        BOOL ok = (ses != nil) || [json[@"result"] isEqual:@"success"];
+        if (!ok && !msg.length) msg = @"Не удалось завершить сессию";
+        if (completion) completion(ses, ok, msg);
     }];
 }
 
-- (void)submitPlayForm:(FHPlayForm *)form pcId:(NSInteger)pcId pin:(NSString *)pin useBonus:(BOOL)useBonus
-            completion:(void (^)(FHBookingResult *))completion {
-    NSString *pin4 = pin.length > 4 ? [pin substringToIndex:4] : (pin ?: @"");
-    if (pin4.length) [FHDiagLog addSecret:pin4];
-    if (form.csrf.length) [FHDiagLog addSecret:form.csrf];
-    // Используем action формы, только если он ведёт на /pc/play этого же ПК; иначе идём на /pc/play?id=N.
-    NSString *path = @"/pc/play";
-    NSMutableDictionary *q = [@{@"id": [@(pcId) stringValue]} mutableCopy];
-    NSURLComponents *c = [NSURLComponents componentsWithString:form.action ?: @""];
-    if ([c.path isEqualToString:@"/pc/play"]) {
-        NSMutableDictionary *aq = [NSMutableDictionary dictionary];
-        for (NSURLQueryItem *it in c.queryItems) if (it.value) aq[it.name] = it.value;
-        if ([aq[@"id"] integerValue] == pcId) q = aq;
+- (void)fetchReviewForSession:(NSInteger)sessionId
+                   completion:(void (^)(FHReview * _Nullable review, NSError * _Nullable error))completion {
+    [self apiFullPath:[FHApiSessionBasePath stringByAppendingString:@"/review"] method:@"GET"
+                query:@{@"id": [@(sessionId) stringValue]} body:nil
+             authMode:FHApiAuthRequired endpoint:FHEndpointSessionReview retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger statusCode, BOOL usedAuth, NSError *err) {
+        if (err || !json) { completion(nil, err); return; }
+        FHReview *rev = [FHReview fromDictionary:json[@"review"]];
+        completion(rev, rev ? nil : FHError(500, @"Отзыв не найден в ответе API"));
+    }];
+}
+
+- (void)submitReviewForSession:(NSInteger)sessionId
+                        rating:(NSInteger)rating
+                       message:(nullable NSString *)message
+                    completion:(void (^)(FHReview * _Nullable review, NSError * _Nullable error))completion {
+    NSInteger clampedRating = MAX(1, MIN(5, rating));
+    [[FHDiagLog shared] add:@"session" text:[NSString stringWithFormat:@"POST /gamer/session/review id=%ld rating=%ld",
+                                             (long)sessionId, (long)clampedRating]];
+    NSMutableDictionary *body = [@{
+        @"id": @(sessionId),
+        @"rating": @(clampedRating),
+    } mutableCopy];
+    if (message != nil) {
+        body[@"message"] = FHTruncateString(message, 2000);
     }
-    NSArray *fields = [form postFieldsWithPin:(form.hasPin ? pin4 : nil) useBonus:useBonus];
-    NSString *sentBonus = @"0";
-    for (NSArray *kv in fields) if ([kv[0] isEqualToString:@"Pc[use_bonus]"]) sentBonus = kv[1];
-    [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"POST %@ (%@): поля %@; PIN %@; Pc[use_bonus]=%@ (%@)",
-                                          form.action ?: @"/pc/play", form.resume ? @"«Продолжить»" : @"обычная форма",
-                                          [[FHPlayForm namesOf:fields] componentsJoinedByString:@", "],
-                                          form.hasPin ? [NSString stringWithFormat:@"%lu симв.", (unsigned long)pin4.length] : @"не нужен",
-                                          sentBonus, [sentBonus isEqualToString:@"1"] ? @"списать бонусные минуты" : @"накапливать"]];
-    __weak FHClient *weakSelf = self;
-    [self postPath:path query:q form:fields completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *e2) {
-        FHBookingResult *r = [FHClient bookingResult:resp body:body error:e2];
-        if (r.outcome == FHBookingOutcomeNotLoggedIn) weakSelf.loggedIn = NO;
-        [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"итог POST: outcome=%ld; %@", (long)r.outcome, [r summary]]];
-        completion(r);
-    }];
-}
-
-+ (FHBookingResult *)bookingResult:(NSHTTPURLResponse *)resp body:(NSString *)body error:(NSError *)e2 {
-    FHBookingResult *r = [FHBookingResult new];
-    r.error = e2;
-    r.httpStatus = resp.statusCode;
-    r.location = resp ? [FHClient location:resp] : nil;
-    if (r.location.length == 0) r.location = nil;
-    r.finalURL = resp.URL.absoluteString;
-    r.pageTitle = [FHParser pageTitle:body ?: @""];
-    r.siteMessages = [FHParser siteMessages:body ?: @""];
-    r.outcome = resp ? [FHParser bookingOutcomeForStatus:resp.statusCode location:r.location body:body] : FHBookingOutcomeUnknown;
-    return r;
-}
-
-- (void)postBookingPc:(NSInteger)pcId address:(NSString *)address csrf:(NSString *)csrf pin:(NSString *)pin
-           completion:(void (^)(FHBookingResult *))completion {
-    NSString *pin4 = pin.length > 4 ? [pin substringToIndex:4] : (pin ?: @"");
-    [FHDiagLog addSecret:pin4];
-    __weak FHClient *weakSelf = self;
-    [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"POST /pc/play?id=%ld: moonlight_url=%@, PIN %lu симв.",
-                                          (long)pcId, address, (unsigned long)pin4.length]];
-    [self postPath:@"/pc/play" query:@{@"id": [@(pcId) stringValue]} form:@[
-        @[@"_csrf", csrf],
-        @[@"moonlight_url", address],
-        @[@"Pc[pin]", pin4],
-        @[@"Pc[use_bonus]", @"0"],
-    ] completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *e2) {
-        FHBookingResult *r = [FHBookingResult new];
-        r.error = e2;
-        r.httpStatus = resp.statusCode;
-        r.location = resp ? [FHClient location:resp] : nil;
-        if (r.location.length == 0) r.location = nil;
-        r.finalURL = resp.URL.absoluteString;
-        r.pageTitle = [FHParser pageTitle:body ?: @""];
-        r.siteMessages = [FHParser siteMessages:body ?: @""];
-        r.outcome = resp ? [FHParser bookingOutcomeForStatus:resp.statusCode location:r.location body:body] : FHBookingOutcomeUnknown;
-        if (r.outcome == FHBookingOutcomeNotLoggedIn) weakSelf.loggedIn = NO;
-        [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"итог POST: outcome=%ld; %@", (long)r.outcome, [r summary]]];
-        completion(r);
+    [self apiFullPath:[FHApiSessionBasePath stringByAppendingString:@"/review"] method:@"POST" query:nil body:body
+             authMode:FHApiAuthRequired endpoint:FHEndpointSaveSessionReview retryOn401:YES
+           completion:^(NSDictionary *json, NSDictionary *headers, NSInteger statusCode, BOOL usedAuth, NSError *err) {
+        if (err || !json) {
+            completion(nil, err ?: FHError(statusCode, @"Оценка не сохранилась"));
+            return;
+        }
+        FHReview *rev = [FHReview fromDictionary:json[@"review"]];
+        completion(rev, rev ? nil : FHError(500, @"API не вернул данные отзыва"));
     }];
 }
 
 - (void)checkSessionForPc:(NSInteger)pcId attempts:(NSInteger)attempts interval:(NSTimeInterval)interval
                completion:(void (^)(FHSessionCheck, FHSession *, NSString *))completion {
+    NSInteger maxAttempts = MAX(attempts, 1);
+    [self runCheckSessionForPc:pcId
+                  attemptIndex:1
+                   maxAttempts:maxAttempts
+                      interval:MAX(interval, 0)
+                        readOK:0
+                     lastError:nil
+                         epoch:self.authEpoch
+                    completion:completion];
+}
+
+- (void)runCheckSessionForPc:(NSInteger)pcId
+                attemptIndex:(NSInteger)tries
+                 maxAttempts:(NSInteger)maxAttempts
+                    interval:(NSTimeInterval)interval
+                      readOK:(NSInteger)readOK
+                   lastError:(nullable NSString *)lastError
+                       epoch:(NSUInteger)epoch
+                  completion:(void (^)(FHSessionCheck check, FHSession * _Nullable session, NSString * _Nullable note))completion {
+    if (self.authEpoch != epoch) {
+        if (completion) completion(FHSessionCheckFailed, nil, @"Сессия изменена");
+        return;
+    }
     __weak FHClient *weakSelf = self;
-    __block NSInteger tries = 0, readOK = 0;
-    __block NSString *lastError = nil;
-    __block void (^attempt)(void);
-    void (^attemptBlock)(void) = ^{
-        tries += 1;
-        [weakSelf fetchSessions:^(NSArray<FHSession *> *sessions, NSError *error) {
-            if (error) {
-                lastError = error.localizedDescription;
-            } else {
-                readOK += 1;
-                for (FHSession *s in sessions) {
-                    if (s.active && s.pcId == pcId) {
-                        NSString *n = [NSString stringWithFormat:@"В /session/list есть активная сессия %ld на этом ПК.", (long)s.sessionId];
+    [self fetchPlaySuccessForPc:pcId withResume:NO completion:^(FHPlaySuccess *ps, NSInteger status, NSError *err) {
+        FHClient *s = weakSelf;
+        if (!s || s.authEpoch != epoch) {
+            if (completion) completion(FHSessionCheckFailed, nil, @"Сессия изменена");
+            return;
+        }
+        if (ps && ps.session && status >= 200 && status < 300) {
+            NSString *n = [NSString stringWithFormat:@"API /gamer/pc/play-success подтвердил активную сессию %ld на ПК %ld.",
+                           (long)ps.session.sessionId, (long)pcId];
+            [[FHDiagLog shared] add:@"book" text:n];
+            if (completion) completion(FHSessionCheckActive, ps.session, n);
+            return;
+        }
+        if (status == 404) {
+            [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"проверка %ld/%ld: /gamer/pc/play-success вернул HTTP 404 (активной сессии нет)",
+                                                  (long)tries, (long)maxAttempts]];
+            [s finishOrScheduleNextSessionCheckForPc:pcId
+                                         attemptIndex:tries
+                                          maxAttempts:maxAttempts
+                                             interval:interval
+                                               readOK:readOK + 1
+                                            lastError:lastError
+                                                epoch:epoch
+                                           completion:completion];
+            return;
+        }
+        NSString *errText = err.localizedDescription ?: [NSString stringWithFormat:@"HTTP %ld", (long)status];
+        if (status == 401) {
+            [s finishOrScheduleNextSessionCheckForPc:pcId
+                                         attemptIndex:tries
+                                          maxAttempts:maxAttempts
+                                             interval:interval
+                                               readOK:readOK
+                                            lastError:errText
+                                                epoch:epoch
+                                           completion:completion];
+            return;
+        }
+        // При 403, 5xx или сетевом сбое перепроверяем через GET /gamer/session?status=1&pc_id=.
+        [s fetchSessionsWithStatus:@1
+                              pcId:(pcId > 0 ? @(pcId) : nil)
+                            gameId:nil
+                         dateStart:nil
+                           dateEnd:nil
+                              page:1
+                           perPage:20
+                      expandReview:NO
+                        completion:^(FHSessionListPage *pageResult, NSError *e2) {
+            FHClient *s2 = weakSelf;
+            if (!s2 || s2.authEpoch != epoch) {
+                if (completion) completion(FHSessionCheckFailed, nil, @"Сессия изменена");
+                return;
+            }
+            NSInteger nextReadOK = readOK;
+            NSString *nextLastError = errText;
+            if (!e2 && pageResult) {
+                for (FHSession *ses in pageResult.items) {
+                    if (ses.active && (pcId <= 0 || ses.pcId == pcId)) {
+                        [s2 recordAndApplyStartContextForSession:ses pc:nil fallbackPcId:(ses.pcId > 0 ? ses.pcId : pcId)];
+                        NSString *n = [NSString stringWithFormat:@"API /gamer/session подтвердил активную сессию %ld на этом ПК.",
+                                       (long)ses.sessionId];
                         [[FHDiagLog shared] add:@"book" text:n];
-                        attempt = nil;
-                        completion(FHSessionCheckActive, s, n);
+                        if (completion) completion(FHSessionCheckActive, ses, n);
                         return;
                     }
                 }
-                NSUInteger active = [[sessions filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"active == YES"]] count];
-                [[FHDiagLog shared] add:@"book" text:[NSString stringWithFormat:@"проверка %ld/%ld: строк %lu, активных %lu, на ПК %ld нет",
-                                                      (long)tries, (long)attempts, (unsigned long)sessions.count, (unsigned long)active, (long)pcId]];
+                nextReadOK += 1;
+            } else if (e2) {
+                nextLastError = e2.localizedDescription ?: nextLastError;
             }
-            if (tries < attempts) {
-                void (^next)(void) = attempt;
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (next) next(); });
+            [s2 finishOrScheduleNextSessionCheckForPc:pcId
+                                          attemptIndex:tries
+                                           maxAttempts:maxAttempts
+                                              interval:interval
+                                                readOK:nextReadOK
+                                             lastError:nextLastError
+                                                 epoch:epoch
+                                            completion:completion];
+        }];
+    }];
+}
+
+- (void)finishOrScheduleNextSessionCheckForPc:(NSInteger)pcId
+                                 attemptIndex:(NSInteger)tries
+                                  maxAttempts:(NSInteger)maxAttempts
+                                     interval:(NSTimeInterval)interval
+                                       readOK:(NSInteger)readOK
+                                    lastError:(nullable NSString *)lastError
+                                        epoch:(NSUInteger)epoch
+                                   completion:(void (^)(FHSessionCheck check, FHSession * _Nullable session, NSString * _Nullable note))completion {
+    if (tries < maxAttempts) {
+        __weak FHClient *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            FHClient *s = weakSelf;
+            if (!s || s.authEpoch != epoch) {
+                if (completion) completion(FHSessionCheckFailed, nil, @"Сессия изменена");
                 return;
             }
-            attempt = nil;
-            if (readOK == tries) {
-                completion(FHSessionCheckNone, nil, [NSString stringWithFormat:@"Список сессий прочитан %ld раз за ~%.0f с: активной сессии на этом ПК нет.",
-                                                     (long)tries, interval * (tries - 1)]);
-            } else if (readOK > 0) {
-                completion(FHSessionCheckFailed, nil, [NSString stringWithFormat:@"Список сессий прочитан %ld из %ld раз (сессии нет), но не каждый раз: %@",
-                                                       (long)readOK, (long)tries, lastError ?: @"ошибка"]);
-            } else {
-                completion(FHSessionCheckFailed, nil, [NSString stringWithFormat:@"Список сессий проверить не удалось: %@", lastError ?: @"ошибка"]);
+            [s runCheckSessionForPc:pcId
+                       attemptIndex:tries + 1
+                        maxAttempts:maxAttempts
+                           interval:interval
+                             readOK:readOK
+                          lastError:lastError
+                              epoch:epoch
+                         completion:completion];
+        });
+        return;
+    }
+    if (!completion) return;
+    if (readOK == maxAttempts) {
+        completion(FHSessionCheckNone, nil, [NSString stringWithFormat:@"Проверено %ld раз за ~%.0f с: активной сессии на этом ПК нет.",
+                                             (long)maxAttempts, interval * MAX(maxAttempts - 1, 0)]);
+    } else if (readOK > 0) {
+        completion(FHSessionCheckFailed, nil, [NSString stringWithFormat:@"Статус сессии проверен %ld из %ld раз (сессии нет): %@",
+                                               (long)readOK, (long)maxAttempts, lastError ?: @"ошибка"]);
+    } else {
+        completion(FHSessionCheckFailed, nil, [NSString stringWithFormat:@"Проверить статус сессии не удалось: %@", lastError ?: @"ошибка"]);
+    }
+}
+
+- (void)activeSessionForPc:(NSInteger)pcId completion:(void (^)(FHSession *, NSError *))completion {
+    if (pcId > 0) {
+        __weak FHClient *weakSelf = self;
+        [self fetchPlaySuccessForPc:pcId withResume:NO completion:^(FHPlaySuccess *ps, NSInteger status, NSError *err) {
+            if (ps && ps.session && status >= 200 && status < 300) {
+                completion(ps.session, nil);
+                return;
             }
+            if (status == 404) {
+                completion(nil, nil);
+                return;
+            }
+            if (status == 401) {
+                completion(nil, err);
+                return;
+            }
+            [weakSelf fetchSessionsWithStatus:@1 pcId:@(pcId) gameId:nil dateStart:nil dateEnd:nil page:1 perPage:20 expandReview:NO
+                                   completion:^(FHSessionListPage *pageResult, NSError *error) {
+                if (error) { completion(nil, error); return; }
+                for (FHSession *s in pageResult.items) {
+                    if (s.active && s.pcId == pcId) { completion(s, nil); return; }
+                }
+                completion(nil, nil);
+            }];
         }];
-    };
-    attempt = attemptBlock;
-    attempt();
+        return;
+    }
+    [self fetchSessionsWithStatus:@1 pcId:nil gameId:nil dateStart:nil dateEnd:nil page:1 perPage:20 expandReview:NO
+                       completion:^(FHSessionListPage *pageResult, NSError *error) {
+        if (error) { completion(nil, error); return; }
+        for (FHSession *s in pageResult.items) {
+            if (s.active) { completion(s, nil); return; }
+        }
+        completion(nil, nil);
+    }];
+}
+
+- (void)fetchSessions:(void (^)(NSArray<FHSession *> *, NSError *))completion {
+    [self fetchSessionsWithStatus:nil pcId:nil gameId:nil dateStart:nil dateEnd:nil page:1 perPage:50 expandReview:YES
+                       completion:^(FHSessionListPage *pageResult, NSError *error) {
+        completion(pageResult.items, error);
+    }];
 }
 
 - (void)closeSession:(NSInteger)sessionId completion:(void (^)(BOOL, NSString *))completion {
-    __weak FHClient *weakSelf = self;
-    [self authGetPath:@"/session/close" query:@{@"id": [@(sessionId) stringValue]} completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err) { completion(NO, err.localizedDescription); return; }
-        [weakSelf fetchSessions:^(NSArray<FHSession *> *sessions, NSError *e2) {
-            if (e2) { completion(NO, e2.localizedDescription); return; }
-            for (FHSession *s in sessions) {
-                if (s.sessionId == sessionId && s.active) { completion(NO, @"Сессия всё ещё активна"); return; }
-            }
-            completion(YES, nil);
-        }];
+    [self closeSessionWithResult:sessionId completion:^(FHSession *session, BOOL ok, NSString *message) {
+        completion(ok, message);
     }];
 }
 
 - (void)rateSession:(NSInteger)sessionId stars:(NSInteger)stars message:(NSString *)message
          completion:(void (^)(BOOL, NSString *))completion {
-    NSDictionary *q = @{@"id": [@(sessionId) stringValue]};
-    __weak FHClient *weakSelf = self;
-    [self authGetPath:@"/session/review" query:q completion:^(NSHTTPURLResponse *resp, NSString *body, NSData *data, NSError *err) {
-        if (err) { completion(NO, err.localizedDescription); return; }
-        NSString *csrf = [FHParser csrfToken:body];
-        if (!csrf) { completion(NO, @"Форма оценки недоступна"); return; }
-        NSInteger s = MAX(1, MIN(5, stars));
-        [weakSelf postPath:@"/session/review" query:q form:@[
-            @[@"_csrf", csrf],
-            @[@"Review[rating]", [@(s) stringValue]],
-            @[@"Review[message]", message ?: @""],
-        ] completion:^(NSHTTPURLResponse *r2, NSString *b2, NSData *d2, NSError *e2) {
-            BOOL ok = !e2 && r2 && [FHClient isRedirect:r2];
-            completion(ok, ok ? nil : (e2.localizedDescription ?: @"Оценка не сохранилась"));
-        }];
+    [self submitReviewForSession:sessionId rating:stars message:message completion:^(FHReview *review, NSError *error) {
+        completion(review != nil && !error, error.localizedDescription);
     }];
 }
 

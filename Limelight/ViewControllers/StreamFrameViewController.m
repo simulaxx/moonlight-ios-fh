@@ -22,6 +22,10 @@
 #import <AVFoundation/AVDisplayCriteria.h>
 #import <AVKit/AVDisplayManager.h>
 #import <AVKit/UIWindow.h>
+#else
+#import "FHLowBalanceWarningView.h"
+#import "FHStreamBalanceMonitor.h"
+#import <Network/Network.h>
 #endif
 
 @interface AVDisplayCriteria()
@@ -29,6 +33,18 @@
 @property(readonly, nonatomic) float refreshRate;
 - (id)initWithRefreshRate:(float)arg1 videoDynamicRange:(int)arg2;
 @end
+
+#if !TARGET_OS_TV
+static NSTimeInterval FHReconnectDelayForAttempt(NSUInteger attempt) {
+    return attempt == 1 ? 2.0 : (attempt == 2 ? 4.0 : 8.0);
+}
+
+static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInterface, BOOL lastSatisfied, NSInteger lastPrimaryInterface) {
+    // Переподключаемся только когда сеть снова доступна: при смене основного
+    // интерфейса или при восстановлении после потери связи.
+    return satisfied && (primaryInterface != lastPrimaryInterface || !lastSatisfied);
+}
+#endif
 
 @implementation StreamFrameViewController {
     ControllerSupport *_controllerSupport;
@@ -50,6 +66,17 @@
     
 #if !TARGET_OS_TV
     UIScreenEdgePanGestureRecognizer *_exitSwipeRecognizer;
+    FHLowBalanceWarningView *_lowBalanceWarningView;
+    FHStreamBalanceMonitor *_balanceMonitor;
+    nw_path_monitor_t _pathMonitor;
+    dispatch_queue_t _pathMonitorQueue;
+    BOOL _pathMonitorActive;
+    BOOL _pathMonitorFirstEvent;
+    BOOL _lastPathSatisfied;
+    NSInteger _lastPrimaryInterfaceType;
+    BOOL _reconnecting;
+    NSUInteger _reconnectAttempts;
+    NSUInteger _reconnectGeneration;
 #endif
 }
 
@@ -151,11 +178,7 @@
     _tipLabel.textAlignment = NSTextAlignmentCenter;
     _tipLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height * 0.9);
     
-    _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
-                                            renderView:_streamView
-                                   connectionCallbacks:self];
-    NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
-    [opQueue addOperation:_streamMan];
+    [self startStreamManager];
     
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(applicationWillResignActive:)
@@ -211,13 +234,105 @@
     [self.view addSubview:_tipLabel];
 }
 
+- (void)startStreamManager {
+    _streamMan = [[StreamManager alloc] initWithConfig:self.streamConfig
+                                            renderView:_streamView
+                                   connectionCallbacks:self];
+    NSOperationQueue* opQueue = [[NSOperationQueue alloc] init];
+    [opQueue addOperation:_streamMan];
+}
+
 - (UIView *)viewForZoomingInScrollView:(UIScrollView *)scrollView {
     return _streamView;
 }
 
+#if !TARGET_OS_TV
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    [self layoutLowBalanceWarningView];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self layoutLowBalanceWarningView];
+}
+
+- (void)layoutLowBalanceWarningView {
+    if (_lowBalanceWarningView == nil) {
+        return;
+    }
+    CGRect bounds = self.view.bounds;
+    if (CGRectIsEmpty(bounds)) {
+        return;
+    }
+    UIEdgeInsets safe = UIEdgeInsetsZero;
+    if (@available(iOS 11.0, *)) {
+        safe = self.view.safeAreaInsets;
+    }
+    CGFloat left = safe.left + 16.0;
+    CGFloat top = safe.top + 16.0;
+    CGFloat rightLimit = bounds.size.width - safe.right - 16.0;
+
+    if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone) {
+        OnScreenControlsLevel oscLevel = _streamView ? [_streamView getCurrentOscState] : OnScreenControlsLevelOff;
+        if (oscLevel == OnScreenControlsLevelFull) {
+            CGFloat shiftedLeft = MAX(left, bounds.size.width * 0.1 + 40.0);
+            if (rightLimit - shiftedLeft >= 220.0) {
+                left = shiftedLeft;
+            }
+        }
+    }
+
+    CGFloat maxWidth = MAX(0.0, rightLimit - left);
+    CGSize size = [FHLowBalanceWarningView preferredSizeForMaxWidth:maxWidth];
+    CGRect frame = CGRectMake(left, top, size.width, size.height);
+    if (_overlayView != nil && !_overlayView.hidden && _overlayView.text.length > 0 && CGRectIntersectsRect(frame, _overlayView.frame)) {
+        frame.origin.y = MAX(frame.origin.y, CGRectGetMaxY(_overlayView.frame) + 8.0);
+    }
+    _lowBalanceWarningView.frame = frame;
+    if (!_lowBalanceWarningView.hidden && self.view.subviews.lastObject != _lowBalanceWarningView) {
+        [self.view bringSubviewToFront:_lowBalanceWarningView];
+    }
+}
+
+- (void)startBalanceMonitor {
+    [self stopBalanceMonitorAndDismissWarning];
+    __weak typeof(self) weakSelf = self;
+    _balanceMonitor = [[FHStreamBalanceMonitor alloc] initWithHostAddress:self.streamConfig.host
+                                                                httpsPort:self.streamConfig.httpsPort
+                                                           warningHandler:^(NSInteger remainingMinutes) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        [s showLowBalanceWarningForMinutes:remainingMinutes];
+    }];
+    [_balanceMonitor start];
+}
+
+- (void)stopBalanceMonitorAndDismissWarning {
+    [_balanceMonitor stop];
+    _balanceMonitor = nil;
+    [_lowBalanceWarningView dismissImmediately];
+}
+
+- (void)showLowBalanceWarningForMinutes:(NSInteger)minutes {
+    if (_lowBalanceWarningView == nil) {
+        _lowBalanceWarningView = [[FHLowBalanceWarningView alloc] initWithFrame:CGRectZero];
+        _lowBalanceWarningView.userInteractionEnabled = NO;
+        [self.view addSubview:_lowBalanceWarningView];
+    }
+    [self layoutLowBalanceWarningView];
+    [_lowBalanceWarningView showWithRemainingMinutes:minutes];
+    [self.view bringSubviewToFront:_lowBalanceWarningView];
+}
+#endif
+
 - (void)willMoveToParentViewController:(UIViewController *)parent {
     // Only cleanup when we're being destroyed
     if (parent == nil) {
+#if !TARGET_OS_TV
+        [self cancelPathMonitoringAndReconnect];
+        [self stopBalanceMonitorAndDismissWarning];
+#endif
         [_controllerSupport cleanup];
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [_streamMan stopStream];
@@ -303,9 +418,16 @@
     else {
         [_overlayView setHidden:YES];
     }
+#if !TARGET_OS_TV
+    [self layoutLowBalanceWarningView];
+#endif
 }
 
 - (void) returnToMainFrame {
+#if !TARGET_OS_TV
+    [self cancelPathMonitoringAndReconnect];
+    [self stopBalanceMonitorAndDismissWarning];
+#endif
     // Reset display mode back to default
     [self updatePreferredDisplayMode:NO];
     
@@ -317,6 +439,9 @@
 
 // This will fire if the user opens control center or gets a low battery message
 - (void)applicationWillResignActive:(NSNotification *)notification {
+#if !TARGET_OS_TV
+    [_balanceMonitor appWillResignActive];
+#endif
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
     }
@@ -347,12 +472,19 @@
         [_inactivityTimer invalidate];
         _inactivityTimer = nil;
     }
+#if !TARGET_OS_TV
+    [_balanceMonitor appDidBecomeActive];
+#endif
 }
 
 // This fires when the home button is pressed
 - (void)applicationDidEnterBackground:(UIApplication *)application {
     Log(LOG_I, @"Terminating stream immediately for backgrounding");
 
+#if !TARGET_OS_TV
+    [self cancelPathMonitoringAndReconnect];
+    [self stopBalanceMonitorAndDismissWarning];
+#endif
     if (_inactivityTimer != nil) {
         [_inactivityTimer invalidate];
         _inactivityTimer = nil;
@@ -367,9 +499,181 @@
     [self returnToMainFrame];
 }
 
+#if !TARGET_OS_TV
+- (NSInteger)primaryInterfaceTypeForPath:(nw_path_t)path {
+    if (nw_path_uses_interface_type(path, nw_interface_type_cellular)) {
+        return nw_interface_type_cellular;
+    }
+    if (nw_path_uses_interface_type(path, nw_interface_type_wifi)) {
+        return nw_interface_type_wifi;
+    }
+    if (nw_path_uses_interface_type(path, nw_interface_type_wired)) {
+        return nw_interface_type_wired;
+    }
+    return nw_interface_type_other;
+}
+
+- (void)startPathMonitor {
+    if (@available(iOS 12.0, *)) {
+        if (_pathMonitor != nil) {
+            return;
+        }
+        _pathMonitorFirstEvent = YES;
+        _lastPathSatisfied = YES;
+        _lastPrimaryInterfaceType = -1;
+        _pathMonitorActive = YES;
+        _pathMonitorQueue = dispatch_queue_create("org.moonlight.stream.pathmonitor", DISPATCH_QUEUE_SERIAL);
+        nw_path_monitor_t monitor = nw_path_monitor_create();
+        nw_path_monitor_set_queue(monitor, _pathMonitorQueue);
+        __weak typeof(self) weakSelf = self;
+        nw_path_monitor_set_update_handler(monitor, ^(nw_path_t path) {
+            __strong typeof(weakSelf) s = weakSelf;
+            if (s == nil) {
+                return;
+            }
+            BOOL satisfied = nw_path_get_status(path) == nw_path_status_satisfied;
+            NSInteger primary = [s primaryInterfaceTypeForPath:path];
+            if (s->_pathMonitorFirstEvent) {
+                s->_pathMonitorFirstEvent = NO;
+                s->_lastPathSatisfied = satisfied;
+                s->_lastPrimaryInterfaceType = primary;
+                return;
+            }
+            BOOL shouldReconnect = FHShouldReconnectForPathChange(satisfied, primary, s->_lastPathSatisfied, s->_lastPrimaryInterfaceType);
+            s->_lastPathSatisfied = satisfied;
+            s->_lastPrimaryInterfaceType = primary;
+            if (!shouldReconnect) {
+                return;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) strongSelf = weakSelf;
+                if (strongSelf == nil || !strongSelf->_pathMonitorActive || strongSelf->_reconnecting || strongSelf->_streamMan == nil) {
+                    return;
+                }
+                [strongSelf scheduleReconnectAttempts];
+            });
+        });
+        _pathMonitor = monitor;
+        nw_path_monitor_start(monitor);
+    }
+}
+
+- (void)stopPathMonitor {
+    if (@available(iOS 12.0, *)) {
+        if (_pathMonitor != nil) {
+            nw_path_monitor_cancel(_pathMonitor);
+            _pathMonitor = nil;
+        }
+    }
+    _pathMonitorActive = NO;
+    _pathMonitorQueue = nil;
+    _pathMonitorFirstEvent = NO;
+}
+
+- (void)cancelPathMonitoringAndReconnect {
+    _reconnectGeneration++;
+    _reconnecting = NO;
+    [self stopPathMonitor];
+}
+
+- (void)scheduleReconnectAttempts {
+    _reconnectGeneration++;
+    _reconnecting = YES;
+    _reconnectAttempts = 0;
+    [self scheduleNextReconnectAttempt];
+}
+
+- (void)scheduleNextReconnectAttempt {
+    NSTimeInterval delay = FHReconnectDelayForAttempt(_reconnectAttempts + 1);
+    NSUInteger generation = _reconnectGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s == nil || generation != s->_reconnectGeneration || !s->_reconnecting) {
+            return;
+        }
+        [s performReconnectAttempt];
+    });
+}
+
+- (void)showReconnectingOverlay {
+    [_stageLabel setText:@"Переподключение…"];
+    [_stageLabel sizeToFit];
+    _stageLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height / 2);
+    _stageLabel.hidden = NO;
+    [_spinner setHidden:NO];
+    [_spinner startAnimating];
+    [_overlayView setHidden:YES];
+    [self.view bringSubviewToFront:_stageLabel];
+    [self.view bringSubviewToFront:_spinner];
+}
+
+- (void)performReconnectAttempt {
+    if (!_reconnecting) {
+        return;
+    }
+    _reconnectAttempts++;
+    [self showReconnectingOverlay];
+    [_statsUpdateTimer invalidate];
+    _statsUpdateTimer = nil;
+    [_streamMan stopStream];
+    NSUInteger generation = _reconnectGeneration;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s == nil || generation != s->_reconnectGeneration || !s->_reconnecting) {
+            return;
+        }
+        [s startStreamManager];
+    });
+}
+
+- (void)handleReconnectFailure {
+    if (![NSThread isMainThread]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf handleReconnectFailure];
+        });
+        return;
+    }
+    if (!_reconnecting) {
+        return;
+    }
+    [_statsUpdateTimer invalidate];
+    _statsUpdateTimer = nil;
+    [self stopBalanceMonitorAndDismissWarning];
+    if (_reconnectAttempts >= 3) {
+        [self reconnectFailed];
+        return;
+    }
+    [self scheduleNextReconnectAttempt];
+}
+
+- (void)reconnectFailed {
+    [self cancelPathMonitoringAndReconnect];
+    [UIApplication sharedApplication].idleTimerDisabled = NO;
+    __weak typeof(self) weakSelf = self;
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
+                                                                  message:@"Не удалось переподключиться после смены сети"
+                                                           preferredStyle:UIAlertControllerStyleAlert];
+    [Utils addHelpOptionToDialog:alert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+        __strong typeof(weakSelf) s = weakSelf;
+        [s returnToMainFrame];
+    }]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+#endif
+
 - (void) connectionStarted {
     Log(LOG_I, @"Connection started");
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        self->_reconnectAttempts = 0;
+        self->_reconnectGeneration++;
+        self->_reconnecting = NO;
+        [self startPathMonitor];
+#endif
         // Leave the spinner spinning until it's obscured by
         // the first frame of video.
         self->_stageLabel.hidden = YES;
@@ -386,16 +690,28 @@
                                                                      userInfo:nil
                                                                       repeats:YES];
         }
+#if !TARGET_OS_TV
+        [self startBalanceMonitor];
+#endif
     });
 }
 
 - (void)connectionTerminated:(int)errorCode {
     Log(LOG_I, @"Connection terminated: %d", errorCode);
+#if !TARGET_OS_TV
+    if (_reconnecting) {
+        [self handleReconnectFailure];
+        return;
+    }
+#endif
     
     unsigned int portFlags = LiGetPortFlagsFromTerminationErrorCode(errorCode);
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
     
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        [self stopBalanceMonitorAndDismissWarning];
+#endif
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         
@@ -486,10 +802,19 @@
 
 - (void) stageFailed:(const char*)stageName withError:(int)errorCode portTestFlags:(int)portTestFlags {
     Log(LOG_I, @"Stage %s failed: %d", stageName, errorCode);
+#if !TARGET_OS_TV
+    if (_reconnecting) {
+        [self handleReconnectFailure];
+        return;
+    }
+#endif
     
     unsigned int portTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portTestFlags);
 
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        [self stopBalanceMonitorAndDismissWarning];
+#endif
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         
@@ -518,8 +843,17 @@
 
 - (void) launchFailed:(NSString*)message {
     Log(LOG_I, @"Launch failed: %@", message);
+#if !TARGET_OS_TV
+    if (_reconnecting) {
+        [self handleReconnectFailure];
+        return;
+    }
+#endif
     
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        [self stopBalanceMonitorAndDismissWarning];
+#endif
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         
@@ -636,6 +970,7 @@
     if (@available(iOS 11.0, *)) {
         [self setNeedsUpdateOfHomeIndicatorAutoHidden];
     }
+    [self layoutLowBalanceWarningView];
 #endif
 }
 
@@ -644,6 +979,7 @@
     if (@available(iOS 14.0, *)) {
         [self setNeedsUpdateOfPrefersPointerLocked];
     }
+    [self layoutLowBalanceWarningView];
 #endif
 }
 
@@ -710,5 +1046,24 @@
     return [GCMouse mice].count > 0;
 }
 #endif
+
+- (void)dealloc {
+#if !TARGET_OS_TV
+    [self cancelPathMonitoringAndReconnect];
+    [_balanceMonitor stop];
+    _balanceMonitor = nil;
+    FHLowBalanceWarningView *warningView = _lowBalanceWarningView;
+    _lowBalanceWarningView = nil;
+    if (warningView != nil) {
+        if ([NSThread isMainThread]) {
+            [warningView dismissImmediately];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [warningView dismissImmediately];
+            });
+        }
+    }
+#endif
+}
 
 @end

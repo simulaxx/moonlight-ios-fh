@@ -2,6 +2,8 @@
 //  FHParser.m
 //  Moonlight (форк FogHub)
 //
+//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//
 
 #import "FHParser.h"
 
@@ -15,18 +17,34 @@ static NSRegularExpression *RX(NSString *pattern) {
 }
 
 static NSString *G(NSString *s, NSTextCheckingResult *m, NSUInteger i) {
-    if (m == nil || i >= m.numberOfRanges) return nil;
+    if (s == nil || m == nil || i >= m.numberOfRanges) return nil;
     NSRange r = [m rangeAtIndex:i];
     return r.location == NSNotFound ? nil : [s substringWithRange:r];
 }
 
 static NSTextCheckingResult *First(NSRegularExpression *rx, NSString *s) {
+    if (s.length == 0) return nil;
     return [rx firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+}
+
+static BOOL FHScanHeaderInt(NSString * _Nullable s, NSInteger *outVal) {
+    if (s.length == 0) return NO;
+    NSString *trimmed = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return NO;
+    NSScanner *sc = [NSScanner scannerWithString:trimmed];
+    sc.charactersToBeSkipped = nil;
+    NSInteger v = 0;
+    if ([sc scanInteger:&v] && sc.isAtEnd) {
+        if (outVal) *outVal = v;
+        return YES;
+    }
+    return NO;
 }
 
 @implementation FHParser
 
 + (NSString *)unescape:(NSString *)s {
+    if (s.length == 0) return @"";
     if ([s rangeOfString:@"&"].location == NSNotFound) return s;
     NSMutableString *out = [NSMutableString stringWithCapacity:s.length];
     NSScanner *sc = [NSScanner scannerWithString:s];
@@ -59,6 +77,7 @@ static NSTextCheckingResult *First(NSRegularExpression *rx, NSString *s) {
 }
 
 + (NSString *)htmlText:(NSString *)html {
+    if (html.length == 0) return @"";
     static NSRegularExpression *tag; static dispatch_once_t once;
     dispatch_once(&once, ^{ tag = RX(@"<[^>]+>"); });
     NSString *t = [tag stringByReplacingMatchesInString:html options:0 range:NSMakeRange(0, html.length) withTemplate:@""];
@@ -66,64 +85,8 @@ static NSTextCheckingResult *First(NSRegularExpression *rx, NSString *s) {
     return [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
 }
 
-+ (NSInteger)priceFromLabel:(NSString *)label {
-    NSTextCheckingResult *m = First(RX(@"(\\d+)\\s*₽"), label ?: @"");
-    return m ? [G(label, m, 1) integerValue] : 0;
-}
-
-+ (NSArray<FHPc *> *)parseCards:(NSString *)page {
-    static NSRegularExpression *cardStart, *statusBadge, *fhPlay, *fhBlock, *specs, *latency, *city;
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        cardStart = RX(@"<a class=\"btn btn-gold-glossy\" href=\"/pc/preview\\?id=(\\d+)[^\"]*\"[^>]*>([^<]+)</a>");
-        statusBadge = RX(@"<div class='mb-2 g-0'><span class=\"badge (bg-[a-z]+)[^\"]*\">([^<]+)</span>");
-        fhPlay = RX(@"href=\"/pc/play\\?id=(\\d+)[^\"]*\"[^>]*>([^<]*)</a>");   // Может содержать &amp;gameId=G
-        fhBlock = RX(@"<div class='g-0 row border-top border-2 pt-1'>\\s*<div class='col-6 text-truncate'>(.*?)</div>");
-        specs = RX(@"alt=\"ПК\"> <small class='text-secondary text-truncate'>([^<]*)</small>");
-        latency = RX(@"latency-content'><span[^>]*>~?\\s*(\\d+)\\s*</span>");
-        city = RX(@"location\\.png\"[^>]*>\\s*([^<]+)</small>");
-    });
-    NSArray<NSTextCheckingResult *> *starts = [cardStart matchesInString:page options:0 range:NSMakeRange(0, page.length)];
-    NSMutableArray<FHPc *> *out = [NSMutableArray array];
-    for (NSUInteger i = 0; i < starts.count; i++) {
-        NSTextCheckingResult *m = starts[i];
-        NSUInteger end = (i + 1 < starts.count) ? starts[i + 1].range.location : page.length;
-        NSString *chunk = [page substringWithRange:NSMakeRange(m.range.location, end - m.range.location)];
-        FHPc *pc = [FHPc new];
-        pc.pcId = [G(page, m, 1) integerValue];
-        pc.name = [self htmlText:G(page, m, 2)];
-        NSTextCheckingResult *sb = First(statusBadge, chunk);
-        pc.status = sb ? [self htmlText:G(chunk, sb, 2)] : @"?";
-        NSTextCheckingResult *fb = First(fhBlock, chunk);
-        NSString *fhHtml = fb ? G(chunk, fb, 1) : @"";
-        pc.fhLabel = [self htmlText:fhHtml];
-        NSTextCheckingResult *play = First(fhPlay, fhHtml);
-        if (play && [G(fhHtml, play, 1) integerValue] == pc.pcId) {
-            pc.playPath = [NSString stringWithFormat:@"/pc/play?id=%ld", (long)pc.pcId];
-        }
-        pc.priceRubPerHour = [self priceFromLabel:pc.fhLabel];
-        NSTextCheckingResult *sp = First(specs, chunk);
-        if (sp) pc.specs = [self htmlText:G(chunk, sp, 1)];
-        NSTextCheckingResult *lt = First(latency, chunk);
-        if (lt) pc.siteLatencyMs = [G(chunk, lt, 1) integerValue];
-        NSTextCheckingResult *ct = First(city, chunk);
-        if (ct) pc.city = [self htmlText:G(chunk, ct, 1)];
-        [out addObject:pc];
-    }
-    return out;
-}
-
-+ (FHPc *)parsePc:(NSString *)page pcId:(NSInteger)pcId {
-    for (FHPc *pc in [self parseCards:page]) {
-        if (pc.pcId == pcId) {
-            pc.playStation = [self hasPlayStation:page];
-            return pc;
-        }
-    }
-    return nil;
-}
-
 + (BOOL)hasPlayStation:(NSString *)previewPage {
+    if (previewPage.length == 0) return NO;
     NSRegularExpression *opt = RX(@"<option value=\"\\d+\">([^<]*)</option>");
     for (NSTextCheckingResult *m in [opt matchesInString:previewPage options:0 range:NSMakeRange(0, previewPage.length)]) {
         NSString *o = [[self unescape:G(previewPage, m, 1)] lowercaseString];
@@ -135,16 +98,19 @@ static NSTextCheckingResult *First(NSRegularExpression *rx, NSString *s) {
 }
 
 + (NSString *)csrfToken:(NSString *)page {
+    if (page.length == 0) return nil;
     NSTextCheckingResult *m = First(RX(@"<meta name=\"csrf-token\" content=\"([^\"]+)\""), page);
     if (!m) m = First(RX(@"name=\"_csrf\" value=\"([^\"]+)\""), page);
     return m ? [self unescape:G(page, m, 1)] : nil;
 }
 
 + (BOOL)isLoginPage:(NSString *)page {
+    if (page.length == 0) return NO;
     return [page rangeOfString:@"id=\"login-form\""].location != NSNotFound;
 }
 
 + (NSInteger)pcIdFromText:(NSString *)text {
+    if (text.length == 0) return 0;
     NSTextCheckingResult *m = First(RX(@"foghub\\.ru/pc/(?:preview|play)\\?(?:[^#\\s]*&)?id=(\\d+)"), text);
     if (m) return [G(text, m, 1) integerValue];
     NSString *t = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -154,92 +120,23 @@ static NSTextCheckingResult *First(NSRegularExpression *rx, NSString *s) {
     return 0;
 }
 
-+ (NSArray<FHRateLink *> *)rateLinks:(NSString *)page {
-    NSRegularExpression *rx = RX(@"href=\"(/session/review\\?id=(\\d+)[^\"]*)\"[^>]*>\\s*([^<]*)");
-    NSMutableArray *out = [NSMutableArray array];
-    for (NSTextCheckingResult *m in [rx matchesInString:page options:0 range:NSMakeRange(0, page.length)]) {
-        FHRateLink *l = [FHRateLink new];
-        l.path = [self unescape:G(page, m, 1)];
-        l.sessionId = [G(page, m, 2) integerValue];
-        l.text = [self htmlText:G(page, m, 3)];
-        [out addObject:l];
-    }
-    return out;
-}
-
-+ (NSArray<FHSession *> *)parseSessions:(NSString *)page {
-    NSRegularExpression *rowRx = RX(@"<tr data-key=\"(\\d+)\">(.*?)</tr>");
-    NSRegularExpression *pcRx = RX(@"href=\"/pc/preview\\?id=(\\d+)\"[^>]*>([^<]*)</a>");
-    NSRegularExpression *closeRx = RX(@"href=\"(/session/close\\?id=\\d+)\"");
-    NSRegularExpression *reviewRx = RX(@"href=\"(/session/review\\?id=\\d+)\"");
-    NSRegularExpression *ratingRx = RX(@"Оценка:\\s*(\\d)");
-    NSMutableArray *out = [NSMutableArray array];
-    for (NSTextCheckingResult *m in [rowRx matchesInString:page options:0 range:NSMakeRange(0, page.length)]) {
-        NSString *row = G(page, m, 2);
-        FHSession *s = [FHSession new];
-        s.sessionId = [G(page, m, 1) integerValue];
-        NSTextCheckingResult *pc = First(pcRx, row);
-        if (pc) { s.pcId = [G(row, pc, 1) integerValue]; s.pcName = [self htmlText:G(row, pc, 2)]; }
-        s.active = [row rangeOfString:@"Активна"].location != NSNotFound;
-        NSTextCheckingResult *c = First(closeRx, row); if (c) s.closePath = G(row, c, 1);
-        NSTextCheckingResult *r = First(reviewRx, row); if (r) s.reviewPath = G(row, r, 1);
-        NSString *text = [self htmlText:row];
-        NSTextCheckingResult *rt = First(ratingRx, text); if (rt) s.rating = G(text, rt, 1);
-        [out addObject:s];
-    }
-    return out;
-}
-
 + (NSString *)moonlightURL:(NSString *)playForm {
+    if (playForm.length == 0) return nil;
     NSTextCheckingResult *m = First(RX(@"name=\"moonlight_url\" value=\"([^\"]*)\""), playForm);
     if (!m) return nil;
     NSString *v = [self unescape:G(playForm, m, 1)];
     return v.length ? v : nil;
 }
 
-+ (BOOL)playSucceeded:(NSString *)location {
-    return [location rangeOfString:@"/pc/play-success"].location != NSNotFound;
-}
-
-+ (NSString *)balanceFromJSON:(NSData *)data {
-    if (!data) return nil;
-    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-    if (![obj isKindOfClass:[NSDictionary class]]) return nil;
-    id b = obj[@"balance"];
-    if ([b isKindOfClass:[NSString class]]) return b;
-    if ([b isKindOfClass:[NSNumber class]]) return [b stringValue];
-    return nil;
-}
-
-+ (NSString *)balanceFromPage:(NSString *)page {
-    NSTextCheckingResult *m = First(RX(@"id=\"user-balance\"[^>]*>\\s*Баланс:\\s*([0-9.,]+)"), page);
-    return m ? G(page, m, 1) : nil;
-}
-
-+ (BOOL)hasNextListPage:(NSString *)page currentPage:(NSInteger)page1 {
-    NSString *pat = [NSString stringWithFormat:@"href=\"/pc/list\\?(?:[^\"]*;)?page=%ld(?:&|\")", (long)(page1 + 1)];
-    return First(RX(pat), page) != nil;
-}
-
-+ (BOOL)hasNextPage:(NSString *)page currentPage:(NSInteger)page1 {
-    NSString *pat = [NSString stringWithFormat:@"class=\"page-link\" href=\"[^\"]*[?;]page=%ld(?:&|\")", (long)(page1 + 1)];
-    return First(RX(pat), page) != nil;
-}
-
-+ (NSInteger)totalCount:(NSString *)page {
-    NSTextCheckingResult *m = First(RX(@"class=\"summary\">[^<]*?из\\s*(?:<b>)?\\s*([0-9\\s]+)"), page);
-    if (!m) return -1;
-    NSString *digits = [[G(page, m, 1) componentsSeparatedByCharactersInSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]] componentsJoinedByString:@""];
-    return digits.length ? digits.integerValue : -1;
-}
-
 + (NSString *)previewProbeAddress:(NSString *)previewPage {
+    if (previewPage.length == 0) return nil;
     NSTextCheckingResult *m = First(RX(@"measureAverage\\(\"https?://([^\"/:]+):(\\d+)[^\"]*\"\\)"), previewPage);
     if (!m) return nil;
     return [NSString stringWithFormat:@"%@:%@", G(previewPage, m, 1), G(previewPage, m, 2)];
 }
 
 + (NSString *)moonlightAddressFromPreview:(NSString *)previewPage {
+    if (previewPage.length == 0) return nil;
     NSTextCheckingResult *m = First(RX(@"measureAverage\\(\"https?://([^\"/:]+):(\\d+)[^\"]*\"\\)"), previewPage);
     if (!m) return nil;
     NSInteger port = [G(previewPage, m, 2) integerValue];
@@ -247,157 +144,31 @@ static NSTextCheckingResult *First(NSRegularExpression *rx, NSString *s) {
     return [NSString stringWithFormat:@"%@:%ld", G(previewPage, m, 1), (long)(port - 1)];
 }
 
-/// Делит сетку Yii2 на отдельные блоки карточек: "<div class='col-12 col-md-6 col-lg-3 item ...'>".
-+ (NSArray<NSString *> *)itemChunks:(NSString *)page {
-    NSArray<NSTextCheckingResult *> *starts = [RX(@"<div class='col-12 col-md-6 col-lg-3 item[^']*'>") matchesInString:page options:0 range:NSMakeRange(0, page.length)];
-    NSMutableArray *out = [NSMutableArray array];
-    for (NSUInteger i = 0; i < starts.count; i++) {
-        NSUInteger a = starts[i].range.location;
-        NSUInteger b = (i + 1 < starts.count) ? starts[i + 1].range.location : page.length;
-        [out addObject:[page substringWithRange:NSMakeRange(a, b - a)]];
-    }
-    return out;
-}
-
-+ (NSArray<FHGame *> *)parsePcGames:(NSString *)previewPage {
-    // Логотипы берём с карточек первой страницы игр этого ПК.
-    NSMutableDictionary<NSNumber *, NSString *> *logos = [NSMutableDictionary dictionary];
-    NSRegularExpression *img = RX(@"<img class=\"w-100 h-100\" src=\"([^\"]+)\"");
-    NSRegularExpression *gid = RX(@"gameId=(\\d+)");
-    for (NSString *chunk in [self itemChunks:previewPage]) {
-        NSTextCheckingResult *i = First(img, chunk), *g = First(gid, chunk);
-        if (i && g) logos[@([G(chunk, g, 1) integerValue])] = [self unescape:G(chunk, i, 1)];
-    }
-    // Полный список названий лежит в выпадающем списке фильтра.
-    NSMutableArray<FHGame *> *out = [NSMutableArray array];
-    NSRange selStart = [previewPage rangeOfString:@"id=\"pcgamesearch-game_id\""];
++ (NSArray<FHRegion *> *)parseRegions:(NSString *)page {
+    NSMutableArray<FHRegion *> *out = [NSMutableArray array];
+    if (page.length == 0) return out;
+    NSRange selStart = [page rangeOfString:@"id=\"pcsearch-region\""];
     if (selStart.location == NSNotFound) return out;
-    NSRange selEnd = [previewPage rangeOfString:@"</select>" options:0 range:NSMakeRange(selStart.location, previewPage.length - selStart.location)];
+    NSRange selEnd = [page rangeOfString:@"</select>" options:0 range:NSMakeRange(selStart.location, page.length - selStart.location)];
     if (selEnd.location == NSNotFound) return out;
-    NSString *sel = [previewPage substringWithRange:NSMakeRange(selStart.location, selEnd.location - selStart.location)];
-    NSRegularExpression *opt = RX(@"<option value=\"(\\d+)\">([^<]*)</option>");
+    NSString *sel = [page substringWithRange:NSMakeRange(selStart.location, selEnd.location - selStart.location)];
+    NSRegularExpression *opt = RX(@"<option\\b[^>]*value=\"(\\d+)\"[^>]*>([^<]*)</option>");
     for (NSTextCheckingResult *m in [opt matchesInString:sel options:0 range:NSMakeRange(0, sel.length)]) {
-        FHGame *g = [FHGame new];
-        g.gameId = [G(sel, m, 1) integerValue];
-        g.name = [self htmlText:G(sel, m, 2)];
-        g.logoURL = logos[@(g.gameId)];
-        [out addObject:g];
+        FHRegion *r = [FHRegion new];
+        r.regionId = [G(sel, m, 1) integerValue];
+        r.name = [self htmlText:G(sel, m, 2)];
+        if (r.regionId > 0 && r.name.length > 0) [out addObject:r];
     }
     return out;
 }
 
-+ (NSArray<FHGame *> *)parseGameCards:(NSString *)page {
-    NSRegularExpression *img = RX(@"<img class=\"w-100 h-100\" src=\"([^\"]+)\" alt=\"([^\"]*)\"");
-    NSRegularExpression *title = RX(@"<h5[^>]*>([^<]*)</h5>");
-    NSRegularExpression *fh = RX(@"href=\"/game/preview\\?id=(\\d+)&amp;mode=5\"[^>]*>.*?alt=\"ПК\">\\s*(\\d+)\\s*</a>");
-    NSRegularExpression *all = RX(@"href=\"/game/preview\\?id=(\\d+)\"[^>]*>.*?alt=\"ПК\">\\s*(\\d+)\\s*</a>");
-    NSMutableArray<FHGame *> *out = [NSMutableArray array];
-    for (NSString *chunk in [self itemChunks:page]) {
-        NSTextCheckingResult *f = First(fh, chunk), *a = First(all, chunk);
-        if (!f && !a) continue;
-        FHGame *g = [FHGame new];
-        g.gameId = [G(chunk, f ?: a, 1) integerValue];
-        if (f) g.fhPcCount = [G(chunk, f, 2) integerValue];
-        if (a) g.pcCount = [G(chunk, a, 2) integerValue];
-        NSTextCheckingResult *i = First(img, chunk);
-        if (i) { g.logoURL = [self unescape:G(chunk, i, 1)]; g.name = [self htmlText:G(chunk, i, 2)]; }
-        else { NSTextCheckingResult *t = First(title, chunk); if (t) g.name = [self htmlText:G(chunk, t, 1)]; }
-        [out addObject:g];
-    }
-    return out;
-}
-
-#pragma mark - Распознавание страниц, сообщения и итог брони
+#pragma mark - Распознавание страниц и сообщения
 
 + (NSString *)pageTitle:(NSString *)page {
-    NSTextCheckingResult *m = First(RX(@"<title>(.*?)</title>"), page ?: @"");
+    if (page.length == 0) return nil;
+    NSTextCheckingResult *m = First(RX(@"<title>(.*?)</title>"), page);
     NSString *t = m ? [self htmlText:G(page, m, 1)] : nil;
     return t.length ? t : nil;
-}
-
-+ (BOOL)isSessionListPage:(NSString *)page {
-    return [page rangeOfString:@"SessionSearch["].location != NSNotFound
-        && [page rangeOfString:@"/session/list"].location != NSNotFound;
-}
-
-static NSString *FHAttr(NSString *tag, NSString *name) {
-    NSRegularExpression *rx = RX([NSString stringWithFormat:@"\\s%@\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')", name]);
-    NSTextCheckingResult *m = First(rx, tag);
-    if (!m) return nil;
-    NSString *v = G(tag, m, 1);
-    if (v == nil) v = G(tag, m, 2);
-    return [FHParser unescape:v ?: @""];
-}
-
-+ (FHPlayForm *)parsePlayForm:(NSString *)page {
-    if (page.length == 0) return nil;
-    NSRegularExpression *formRx = RX(@"<form\\b([^>]*)>(.*?)</form>");
-    for (NSTextCheckingResult *fm in [formRx matchesInString:page options:0 range:NSMakeRange(0, page.length)]) {
-        NSString *open = [NSString stringWithFormat:@"<form %@>", G(page, fm, 1)];
-        NSString *action = FHAttr(open, @"action");
-        if (![action hasPrefix:@"/pc/play"] || [action hasPrefix:@"/pc/play-"]) continue;
-        NSString *inner = G(page, fm, 2) ?: @"";
-        NSMutableArray *fields = [NSMutableArray array];
-        BOOL bonusOffered = NO;
-        NSString *bonusLabel = nil;
-        NSRegularExpression *ctl = RX(@"<input\\b[^>]*>|<select\\b([^>]*)>(.*?)</select>|<textarea\\b([^>]*)>(.*?)</textarea>");
-        for (NSTextCheckingResult *c in [ctl matchesInString:inner options:0 range:NSMakeRange(0, inner.length)]) {
-            NSString *whole = [inner substringWithRange:c.range];
-            if ([whole hasPrefix:@"<input"]) {
-                NSString *name = FHAttr(whole, @"name");
-                NSString *type = [FHAttr(whole, @"type") ?: @"text" lowercaseString];
-                if (name.length == 0 || [type isEqualToString:@"submit"] || [type isEqualToString:@"button"]
-                    || [type isEqualToString:@"file"] || [type isEqualToString:@"image"] || [type isEqualToString:@"reset"]) continue;
-                if (([type isEqualToString:@"checkbox"] || [type isEqualToString:@"radio"])
-                    && [whole rangeOfString:@" checked"].location == NSNotFound) continue;
-                [fields addObject:@[name, FHAttr(whole, @"value") ?: @""]];
-            } else if ([whole hasPrefix:@"<select"]) {
-                NSString *selOpen = [NSString stringWithFormat:@"<select %@>", G(inner, c, 1)];
-                NSString *name = FHAttr(selOpen, @"name");
-                if (name.length == 0) continue;
-                NSString *body = G(inner, c, 2) ?: @"";
-                NSString *value = nil, *first = nil;
-                for (NSTextCheckingResult *o in [RX(@"<option\\b([^>]*)>(.*?)</option>") matchesInString:body options:0 range:NSMakeRange(0, body.length)]) {
-                    NSString *ot = [NSString stringWithFormat:@"<option %@>", G(body, o, 1)];
-                    NSString *ov = FHAttr(ot, @"value") ?: @"";
-                    if (!first) first = ov;
-                    if (!value && [ot rangeOfString:@" selected"].location != NSNotFound) value = ov;
-                    if ([name isEqualToString:@"Pc[use_bonus]"] && [ov isEqualToString:@"1"]) {
-                        bonusOffered = YES;
-                        bonusLabel = [self htmlText:G(body, o, 2) ?: @""];
-                    }
-                }
-                [fields addObject:@[name, value ?: first ?: @""]];
-            } else {
-                NSString *taOpen = [NSString stringWithFormat:@"<textarea %@>", G(inner, c, 3)];
-                NSString *name = FHAttr(taOpen, @"name");
-                if (name.length) [fields addObject:@[name, [self unescape:G(inner, c, 4) ?: @""]]];
-            }
-        }
-        FHPlayForm *f = [FHPlayForm new];
-        f.action = action;
-        f.fields = fields;
-        f.bonusOffered = bonusOffered;
-        f.bonusLabel = bonusLabel.length ? bonusLabel : nil;
-        BOOL resumeOn = NO;
-        for (NSArray *kv in fields) {
-            if ([kv[0] isEqualToString:@"moonlight_url"] && [kv[1] length]) f.moonlightURL = kv[1];
-            if ([kv[0] isEqualToString:@"_csrf"] && [kv[1] length]) f.csrf = kv[1];
-            if ([kv[0] isEqualToString:@"Pc[pin]"]) f.hasPin = YES;
-            if ([kv[0] isEqualToString:@"Pc[resume]"] && [kv[1] isEqualToString:@"1"]) resumeOn = YES;
-        }
-        f.resume = resumeOn && !f.hasPin;
-        if (!f.csrf) f.csrf = [self csrfToken:page];
-        NSTextCheckingResult *off = First(RX(@"href=\"(/pc/play\\?id=\\d+(?:&amp;|&)resume=0)\""), page);
-        if (off) f.resumeOffPath = [self unescape:G(page, off, 1)];
-        return f;
-    }
-    return nil;
-}
-
-+ (BOOL)isPlayForm:(NSString *)page {
-    return [page rangeOfString:@"name=\"moonlight_url\""].location != NSNotFound
-        && [page rangeOfString:@"name=\"Pc[pin]\""].location != NSNotFound;
 }
 
 + (NSArray<NSString *> *)siteMessages:(NSString *)page {
@@ -423,45 +194,125 @@ static NSString *FHAttr(NSString *tag, NSString *name) {
 }
 
 + (NSArray<NSString *> *)formActions:(NSString *)page {
+    if (page.length == 0) return @[];
     NSMutableArray *out = [NSMutableArray array];
-    for (NSTextCheckingResult *m in [RX(@"<form[^>]*\\baction=\"([^\"]*)\"") matchesInString:page ?: @"" options:0 range:NSMakeRange(0, page.length)]) {
+    for (NSTextCheckingResult *m in [RX(@"<form[^>]*\\baction=\"([^\"]*)\"") matchesInString:page options:0 range:NSMakeRange(0, page.length)]) {
         [out addObject:[self unescape:G(page, m, 1)]];
     }
     return out;
 }
 
-+ (FHBookingOutcome)bookingOutcomeForStatus:(NSInteger)status location:(NSString *)location body:(NSString *)body {
-    NSString *loc = location ?: @"";
-    if (status >= 300 && status < 400) {
-        if ([self playSucceeded:loc]) return FHBookingOutcomeBooked;
-        if ([loc rangeOfString:@"/site/login"].location != NSNotFound) return FHBookingOutcomeNotLoggedIn;
-        return FHBookingOutcomeUnknown;
+#pragma mark - Разбор ответов API
+
++ (NSString *)headerValue:(NSString *)name inHeaders:(NSDictionary *)headers {
+    if (!headers) return nil;
+    for (id k in headers) {
+        if ([k isKindOfClass:[NSString class]] && [(NSString *)k caseInsensitiveCompare:name] == NSOrderedSame) {
+            id v = headers[k];
+            return [v isKindOfClass:[NSString class]] ? v : [v description];
+        }
     }
-    if (status == 200) {
-        if ([[self pageTitle:body ?: @""] hasPrefix:@"Вы успешно подключились"]) return FHBookingOutcomeBooked;
-        if ([self isPlayForm:body ?: @""] || [self parsePlayForm:body ?: @""]) return FHBookingOutcomeFormReturned;
-        return FHBookingOutcomeUnknown;
-    }
-    if (status >= 400 && status < 500) return FHBookingOutcomeRejected;
-    return FHBookingOutcomeUnknown;
+    return nil;
 }
 
-@end
++ (FHRateLimitInfo *)rateLimitFromHeaders:(NSDictionary *)headers {
+    NSString *lim = [self headerValue:@"X-Rate-Limit-Limit" inHeaders:headers];
+    NSString *rem = [self headerValue:@"X-Rate-Limit-Remaining" inHeaders:headers];
+    NSString *rst = [self headerValue:@"X-Rate-Limit-Reset" inHeaders:headers];
+    NSInteger limVal = -1, remVal = -1, rstVal = -1;
+    BOOL hasLim = FHScanHeaderInt(lim, &limVal);
+    BOOL hasRem = FHScanHeaderInt(rem, &remVal);
+    BOOL hasRst = FHScanHeaderInt(rst, &rstVal);
+    if (!hasLim && !hasRem && !hasRst) return nil;
+    FHRateLimitInfo *info = [FHRateLimitInfo new];
+    info.limit = limVal;
+    info.remaining = remVal;
+    info.resetSeconds = rstVal;
+    info.updatedAt = [NSDate date];
+    return info;
+}
 
-@implementation FHPlayForm
-+ (NSArray<NSString *> *)namesOf:(NSArray<NSArray<NSString *> *> *)fields {
-    NSMutableArray *names = [NSMutableArray array];
-    for (NSArray<NSString *> *kv in fields) if (kv.count) [names addObject:kv[0]];
-    return names;
++ (void)parsePaginationHeaders:(NSDictionary *)headers
+                    totalCount:(NSInteger *)totalCount
+                     pageCount:(NSInteger *)pageCount
+                   currentPage:(NSInteger *)currentPage
+                       perPage:(NSInteger *)perPage {
+    NSInteger val = 0;
+    if (totalCount && FHScanHeaderInt([self headerValue:@"X-Pagination-Total-Count" inHeaders:headers], &val)) *totalCount = val;
+    if (pageCount && FHScanHeaderInt([self headerValue:@"X-Pagination-Page-Count" inHeaders:headers], &val)) *pageCount = val;
+    if (currentPage && FHScanHeaderInt([self headerValue:@"X-Pagination-Current-Page" inHeaders:headers], &val)) *currentPage = val;
+    if (perPage && FHScanHeaderInt([self headerValue:@"X-Pagination-Per-Page" inHeaders:headers], &val)) *perPage = val;
 }
-- (NSArray<NSString *> *)fieldNames { return [FHPlayForm namesOf:self.fields]; }
-- (NSArray<NSArray<NSString *> *> *)postFieldsWithPin:(NSString *)pin useBonus:(BOOL)useBonus {
-    NSMutableArray *out = [NSMutableArray array];
-    for (NSArray<NSString *> *kv in self.fields) {
-        if ([kv[0] isEqualToString:@"Pc[pin]"]) [out addObject:@[kv[0], pin ?: @""]];
-        else if ([kv[0] isEqualToString:@"Pc[use_bonus]"]) [out addObject:@[kv[0], (useBonus && self.bonusOffered) ? @"1" : @"0"]];
-        else [out addObject:kv];
+
++ (NSError *)apiErrorFromStatus:(NSInteger)status data:(NSData *)data headers:(NSDictionary *)headers domain:(NSString *)domain {
+    NSString *msg = nil;
+    if (data.length) {
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if ([obj isKindOfClass:[NSArray class]]) {
+            // Массив ошибок валидации 422: [{"field":"...","message":"..."}]
+            NSMutableArray<NSString *> *msgs = [NSMutableArray array];
+            for (id item in (NSArray *)obj) {
+                if (![item isKindOfClass:[NSDictionary class]]) continue;
+                id m = item[@"message"];
+                if ([m isKindOfClass:[NSString class]] && [(NSString *)m length]) {
+                    if (![msgs containsObject:m]) [msgs addObject:m];
+                }
+            }
+            if (msgs.count) msg = [msgs componentsJoinedByString:@"\n"];
+        } else if ([obj isKindOfClass:[NSDictionary class]]) {
+            // Стандартный формат ошибок Yii: {"name":"...", "message":"...", "code":0, "status":...}
+            NSMutableArray<NSString *> *msgs = [NSMutableArray array];
+            id errs = obj[@"errors"];
+            if ([errs isKindOfClass:[NSDictionary class]]) {
+                [(NSDictionary *)errs enumerateKeysAndObjectsUsingBlock:^(id k, id v, BOOL *stop) {
+                    if ([v isKindOfClass:[NSArray class]]) {
+                        for (id s in (NSArray *)v) {
+                            if ([s isKindOfClass:[NSString class]] && [(NSString *)s length] && ![msgs containsObject:s]) [msgs addObject:s];
+                        }
+                    } else if ([v isKindOfClass:[NSString class]] && [(NSString *)v length] && ![msgs containsObject:v]) {
+                        [msgs addObject:v];
+                    }
+                }];
+            } else if ([errs isKindOfClass:[NSArray class]]) {
+                for (id item in (NSArray *)errs) {
+                    if ([item isKindOfClass:[NSDictionary class]] && [item[@"message"] isKindOfClass:[NSString class]] && [item[@"message"] length]) {
+                        if (![msgs containsObject:item[@"message"]]) [msgs addObject:item[@"message"]];
+                    } else if ([item isKindOfClass:[NSString class]] && [(NSString *)item length]) {
+                        if (![msgs containsObject:item]) [msgs addObject:item];
+                    }
+                }
+            }
+            id m = obj[@"message"];
+            if (msgs.count) {
+                msg = [msgs componentsJoinedByString:@"\n"];
+            } else if ([m isKindOfClass:[NSString class]] && [(NSString *)m length]) {
+                msg = m;
+            }
+            if (!msg.length && [obj[@"name"] isKindOfClass:[NSString class]]) msg = obj[@"name"];
+        }
     }
-    return out;
+    if (status == 429) {
+        FHRateLimitInfo *rl = [self rateLimitFromHeaders:headers];
+        NSString *retry = [self headerValue:@"Retry-After" inHeaders:headers];
+        NSInteger retrySec = 0;
+        FHScanHeaderInt(retry, &retrySec);
+        NSInteger waitSec = (rl && rl.resetSeconds > 0) ? rl.resetSeconds : MAX(retrySec, 0);
+        if (!msg.length) msg = @"Превышен лимит запросов";
+        if (waitSec > 0) msg = [NSString stringWithFormat:@"%@ (повторите через %ld с)", msg, (long)waitSec];
+    }
+    if (!msg.length) {
+        switch (status) {
+            case 400: msg = @"Некорректный запрос или не переданы обязательные параметры"; break;
+            case 401: msg = @"Требуется авторизация или неверные данные входа"; break;
+            case 403: msg = @"Доступ запрещён или действие сейчас недоступно"; break;
+            case 404: msg = @"Объект не найден"; break;
+            case 422: msg = @"Ошибка проверки данных"; break;
+            case 429: msg = @"Превышен лимит запросов"; break;
+            case 500: msg = @"Внутренняя ошибка сервера FogHub"; break;
+            default: msg = [NSString stringWithFormat:@"Ошибка API (HTTP %ld)", (long)status]; break;
+        }
+    }
+    return [NSError errorWithDomain:domain code:status userInfo:@{NSLocalizedDescriptionKey: msg}];
 }
+
 @end

@@ -29,18 +29,35 @@
     return self;
 }
 
+- (void) cancel {
+    [super cancel];
+    [_httpManager cancelRequests];
+}
+
 - (void) main {
+    if (self.isCancelled) {
+        return;
+    }
     // We have to call startPairing before calling any other _callback functions
     NSString* PIN = [self generatePIN];
     [_callback startPairing:PIN];
     
+    if (self.isCancelled) {
+        [_callback pairFailed:@"Pairing cancelled"];
+        return;
+    }
+    
     ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp withUrlRequest:[_httpManager newServerInfoRequest:false]
                                                fallbackError:401 fallbackRequest:[_httpManager newHttpServerInfoRequest]]];
+    if (self.isCancelled) {
+        [_callback pairFailed:@"Pairing cancelled"];
+        return;
+    }
     if ([serverInfoResp isStatusOk]) {
         if (![[serverInfoResp getStringTag:@"PairStatus"] isEqual:@"1"]) {
             NSString* appversion = [serverInfoResp getStringTag:@"appversion"];
-            if (appversion == nil) {
+            if ([appversion length] == 0) {
                 [_callback pairFailed:@"Missing XML element"];
                 return;
             }            
@@ -57,13 +74,17 @@
 - (void) finishPairing:(UIBackgroundTaskIdentifier)bgId
            forResponse:(HttpResponse*)resp
      withFallbackError:(NSString*)errorMsg {
-    [_httpManager executeRequestSynchronously:[HttpRequest requestWithUrlRequest:[_httpManager newUnpairRequest]]];
+    if (self.isCancelled) {
+        [_httpManager executeUnpairSynchronously];
+    } else {
+        [_httpManager executeRequestSynchronously:[HttpRequest requestWithUrlRequest:[_httpManager newUnpairRequest]]];
+    }
     
     if (bgId != UIBackgroundTaskInvalid) {
         [[UIApplication sharedApplication] endBackgroundTask:bgId];
     }
     
-    if (![resp isStatusOk]) {
+    if (resp != nil && ![resp isStatusOk]) {
         // Use the response error if the request failed
         errorMsg = resp.statusMessage;
     }
@@ -91,8 +112,6 @@
     
     NSData* salt = [Utils randomBytes:16];
     NSData* saltedPIN = [self concatData:salt with:[PIN dataUsingEncoding:NSUTF8StringEncoding]];
-
-    Log(LOG_I, @"PIN: %@, salt %@", PIN, salt);
     
     HttpResponse* pairResp = [[HttpResponse alloc] init];
     if ([_callback respondsToSelector:@selector(pairRequestWillSend)]) {
@@ -100,6 +119,10 @@
     }
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:pairResp withUrlRequest:[_httpManager newPairRequest:salt clientCert:_clientCert]]];
     if (![self verifyResponseStatus:pairResp]) {
+        if (self.isCancelled) {
+            [self finishPairing:bgId forResponse:nil withFallbackError:@"Pairing cancelled"];
+            return;
+        }
         // GFE does not allow pairing while a server is busy, but Sunshine does. We give it a try and display the busy error if it fails.
         if ([state hasSuffix:@"_SERVER_BUSY"]) {
             [self finishPairing:bgId forResponse:pairResp withFallbackError:@"You cannot pair while a previous session is still running on the host PC. Quit any running games or reboot the host PC, then try pairing again."];
@@ -107,6 +130,10 @@
         else {
             [self finishPairing:bgId forResponse:pairResp withFallbackError:@"Pairing was declined by the target."];
         }
+        return;
+    }
+    if (self.isCancelled) {
+        [self finishPairing:bgId forResponse:nil withFallbackError:@"Pairing cancelled"];
         return;
     }
     
@@ -139,13 +166,23 @@
     
     HttpResponse* challengeResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:challengeResp withUrlRequest:[_httpManager newChallengeRequest:encryptedChallenge]]];
+    if (self.isCancelled) {
+        [self finishPairing:bgId forResponse:nil withFallbackError:@"Pairing cancelled"];
+        return;
+    }
     if (![self verifyResponseStatus:challengeResp]) {
         [self finishPairing:bgId forResponse:challengeResp withFallbackError:@"Pairing stage #2 failed"];
         return;
     }
     
     NSData* encServerChallengeResp = [Utils hexToBytes:[challengeResp getStringTag:@"challengeresponse"]];
-    NSData* decServerChallengeResp = [cryptoMan aesDecrypt:encServerChallengeResp withKey:aesKey];
+    NSData* decServerChallengeResp = encServerChallengeResp.length > 0 ? [cryptoMan aesDecrypt:encServerChallengeResp withKey:aesKey] : nil;
+    
+    // Ответ хоста обязан содержать hashLength + 16 байт, иначе subdataWithRange: упадёт.
+    if (decServerChallengeResp.length < hashLength + 16) {
+        [self finishPairing:bgId forResponse:challengeResp withFallbackError:@"Pairing stage #2 failed"];
+        return;
+    }
     
     NSData* serverResponse = [decServerChallengeResp subdataWithRange:NSMakeRange(0, hashLength)];
     NSData* serverChallenge = [decServerChallengeResp subdataWithRange:NSMakeRange(hashLength, 16)];
@@ -168,12 +205,23 @@
     
     HttpResponse* secretResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:secretResp withUrlRequest:[_httpManager newChallengeRespRequest:challengeRespEncrypted]]];
+    if (self.isCancelled) {
+        [self finishPairing:bgId forResponse:nil withFallbackError:@"Pairing cancelled"];
+        return;
+    }
     if (![self verifyResponseStatus:secretResp]) {
         [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing stage #3 failed"];
         return;
     }
     
     NSData* serverSecretResp = [Utils hexToBytes:[secretResp getStringTag:@"pairingsecret"]];
+    
+    // pairingsecret = 16 байт secret + подпись; короткий ответ не режем.
+    if (serverSecretResp.length <= 16) {
+        [self finishPairing:bgId forResponse:secretResp withFallbackError:@"Pairing stage #3 failed"];
+        return;
+    }
+    
     NSData* serverSecret = [serverSecretResp subdataWithRange:NSMakeRange(0, 16)];
     NSData* serverSignature = [serverSecretResp subdataWithRange:NSMakeRange(16, serverSecretResp.length - 16)];
     
@@ -198,6 +246,10 @@
     NSData* clientPairingSecret = [self concatData:clientSecret with:[cryptoMan signData:clientSecret withKey:[CryptoManager readKeyFromFile]]];
     HttpResponse* clientSecretResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:clientSecretResp withUrlRequest:[_httpManager newClientSecretRespRequest:[Utils bytesToHex:clientPairingSecret]]]];
+    if (self.isCancelled) {
+        [self finishPairing:bgId forResponse:nil withFallbackError:@"Pairing cancelled"];
+        return;
+    }
     if (![self verifyResponseStatus:clientSecretResp]) {
         [self finishPairing:bgId forResponse:clientSecretResp withFallbackError:@"Pairing stage #4 failed"];
         return;
@@ -205,6 +257,10 @@
     
     HttpResponse* clientPairChallengeResp = [[HttpResponse alloc] init];
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:clientPairChallengeResp withUrlRequest:[_httpManager newPairChallenge]]];
+    if (self.isCancelled) {
+        [self finishPairing:bgId forResponse:nil withFallbackError:@"Pairing cancelled"];
+        return;
+    }
     if (![self verifyResponseStatus:clientPairChallengeResp]) {
         [self finishPairing:bgId forResponse:clientPairChallengeResp withFallbackError:@"Pairing stage #5 failed"];
         return;

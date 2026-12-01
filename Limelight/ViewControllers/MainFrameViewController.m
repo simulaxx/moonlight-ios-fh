@@ -61,6 +61,11 @@
     NSArray* _sortedAppList;
     NSCache* _boxArtCache;
     bool _background;
+    PairManager* _activePairManager;
+    BOOL _pairCancelledByUser;
+    BOOL _pairDeferredToFogHub;
+    BOOL _fogHubDiscoveryPaused;
+    BOOL _openingHostFromFogHub;
 #if TARGET_OS_TV
     UITapGestureRecognizer* _menuRecognizer;
 #else
@@ -70,15 +75,44 @@
 }
 static NSMutableSet* hostList;
 
+- (void)cancelActivePairing {
+    PairManager* pm = nil;
+    @synchronized(self) {
+        pm = _activePairManager;
+        _activePairManager = nil;
+    }
+    [pm cancel];
+}
+
+- (void)presentAlertSafely:(UIAlertController*)alert retries:(NSInteger)retries {
+    UIViewController* top = [self activeViewController];
+    if (top != nil && ![top isKindOfClass:[UIAlertController class]] && !top.isBeingDismissed && !top.isBeingPresented) {
+        [top presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    if (retries <= 0) {
+        return;
+    }
+    __weak MainFrameViewController* weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf presentAlertSafely:alert retries:(retries - 1)];
+    });
+}
+
 - (void)startPairing:(NSString *)PIN {
     // Needs to be synchronous to ensure the alert is shown before any potential
     // failure callback could be invoked.
     dispatch_sync(dispatch_get_main_queue(), ^{
+        self->_pairCancelledByUser = NO;
+        self->_pairDeferredToFogHub = NO;
         self->_pairAlert = [UIAlertController alertControllerWithTitle:@"Pairing"
                                                                message:[NSString stringWithFormat:@"Enter the following PIN on the host machine: %@\n\nIf your host PC is running Sunshine, navigate to the Sunshine web UI to enter the PIN.", PIN]
                                                         preferredStyle:UIAlertControllerStyleAlert];
         [self->_pairAlert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
             self->_pairAlert = nil;
+            self->_pairCancelledByUser = YES;
+            self->_pairDeferredToFogHub = NO;
+            [self cancelActivePairing];
             [self->_discMan startDiscovery];
             [self hideLoadingFrame: ^{
                 [self showHostSelectionView];
@@ -92,9 +126,16 @@ static NSMutableSet* hostList;
         if (fhPcId > 0) {
             [self->_pairAlert addAction:[UIAlertAction actionWithTitle:@"FogHub: забронировать с этим PIN…" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
                 // Сопряжение остаётся ждать в фоне и завершится, когда FogHub передаст PIN на ПК.
-                // Ждём закрытия алерта сопряжения перед показом экрана поверх него.
+                // Сразу сбрасываем _pairAlert, ждём закрытия алерта, затем убираем _loadingFrame
+                // и открываем FogHub от MainFrameViewController.
+                self->_pairAlert = nil;
+                self->_pairDeferredToFogHub = YES;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [FHViewController presentFrom:[self activeViewController] bookPcId:fhPcId pin:PIN];
+                    if (self->_pairCancelledByUser || !self->_pairDeferredToFogHub) return;
+                    [self hideLoadingFrame:^{
+                        if (self->_pairCancelledByUser || !self->_pairDeferredToFogHub) return;
+                        [FHViewController presentFrom:self bookPcId:fhPcId pin:PIN];
+                    }];
                 });
             }]];
         }
@@ -114,25 +155,46 @@ static NSMutableSet* hostList;
     
     [self hideLoadingFrame: ^{
         [self showHostSelectionView];
-        [[self activeViewController] presentViewController:failedDialog animated:YES completion:nil];
+        [self presentAlertSafely:failedDialog retries:6];
     }];
 }
 
 - (void)pairFailed:(NSString *)message {
     dispatch_async(dispatch_get_main_queue(), ^{
+        @synchronized(self) {
+            self->_activePairManager = nil;
+        }
+        if (self->_pairCancelledByUser) {
+            self->_pairAlert = nil;
+            self->_pairDeferredToFogHub = NO;
+            return;
+        }
+        self->_pairDeferredToFogHub = NO;
         if (self->_pairAlert != nil) {
-            [self->_pairAlert dismissViewControllerAnimated:YES completion:^{
+            UIAlertController* alert = self->_pairAlert;
+            self->_pairAlert = nil;
+            [alert dismissViewControllerAnimated:YES completion:^{
                 [self displayPairingFailureDialog:message];
             }];
-            self->_pairAlert = nil;
+        } else {
+            [self displayPairingFailureDialog:message];
         }
     });
 }
 
 - (void)pairSuccessful:(NSData*)serverCert {
     dispatch_async(dispatch_get_main_queue(), ^{
+        @synchronized(self) {
+            self->_activePairManager = nil;
+        }
+        if (self->_pairCancelledByUser) {
+            [self->_pairAlert dismissViewControllerAnimated:YES completion:nil];
+            self->_pairAlert = nil;
+            return;
+        }
         // Store the cert from pairing with the host
         self->_selectedHost.serverCert = serverCert;
+        self->_selectedHost.pairState = PairStatePaired;
         
         [self->_pairAlert dismissViewControllerAnimated:YES completion:nil];
         self->_pairAlert = nil;
@@ -398,13 +460,16 @@ static NSMutableSet* hostList;
     
     [self showLoadingFrame: ^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            // Wait for the PC's status to be known
-            while (host.state == StateUnknown) {
+            // Wait for the PC's status to be known, но не дольше 15 секунд,
+            // иначе вечный спиннер при остановленном discovery.
+            int waitedSeconds = 0;
+            while (host.state == StateUnknown && waitedSeconds++ < 15) {
                 sleep(1);
             }
             
             // Don't bother polling if the server is already offline
-            if (host.state == StateOffline) {
+            // (или так и не озвучился за отведённое время, тоже считаем офлайн)
+            if (host.state == StateOffline || host.state == StateUnknown) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self hideLoadingFrame:^{
                         [self showHostSelectionView];
@@ -460,6 +525,10 @@ static NSMutableSet* hostList;
                     // Polling the server while pairing causes the server to screw up
                     [self->_discMan stopDiscoveryBlocking];
                     PairManager* pMan = [[PairManager alloc] initWithManager:hMan clientCert:self->_clientCert callback:self];
+                    @synchronized(self) {
+                        self->_pairCancelledByUser = NO;
+                        self->_activePairManager = pMan;
+                    }
                     [self->_opQueue addOperation:pMan];
                 }
                 else {
@@ -684,6 +753,11 @@ static NSMutableSet* hostList;
     _streamConfig.optimizeGameSettings = streamSettings.optimizeGames;
     _streamConfig.playAudioOnPC = streamSettings.playAudioOnPC;
     _streamConfig.useFramePacing = streamSettings.useFramePacing;
+    NSInteger frameBufferDepth = streamSettings.frameBufferDepth;
+    if (frameBufferDepth < 0 || frameBufferDepth > 3) {
+        frameBufferDepth = streamSettings.useFramePacing ? 1 : 0;
+    }
+    _streamConfig.frameBufferDepth = (int)frameBufferDepth;
     _streamConfig.swapABXYButtons = streamSettings.swapABXYButtons;
     
     // multiController must be set before calling getConnectedGamepadMask
@@ -709,6 +783,19 @@ static NSMutableSet* hostList;
     _streamConfig.serverCodecModeSupport = app.host.serverCodecModeSupport;
     
     switch (streamSettings.preferredCodec) {
+        case CODEC_PREF_AUTO:
+#if defined(__IPHONE_16_0) || defined(__TVOS_16_0)
+            if (VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) &&
+                (app.host.serverCodecModeSupport & SCM_MASK_AV1) != 0) {
+                _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN8;
+            }
+#endif
+            if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
+                _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265;
+            }
+            _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_H264;
+            break;
+            
         case CODEC_PREF_AV1:
 #if defined(__IPHONE_16_0) || defined(__TVOS_16_0)
             if (VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1)) {
@@ -717,7 +804,6 @@ static NSMutableSet* hostList;
 #endif
             // Fall-through
             
-        case CODEC_PREF_AUTO:
         case CODEC_PREF_HEVC:
             if (VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC)) {
                 _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_H265;
@@ -742,7 +828,8 @@ static NSMutableSet* hostList;
 #if defined(__IPHONE_16_0) || defined(__TVOS_16_0)
     // Add the AV1 Main10 format if AV1 and HDR are both enabled and supported
     if ((_streamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) && streamSettings.enableHdr &&
-        VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) && (AVPlayer.availableHDRModes & AVPlayerHDRModeHDR10) != 0) {
+        VTIsHardwareDecodeSupported(kCMVideoCodecType_AV1) && (AVPlayer.availableHDRModes & AVPlayerHDRModeHDR10) != 0 &&
+        (streamSettings.preferredCodec != CODEC_PREF_AUTO || (app.host.serverCodecModeSupport & SCM_AV1_MAIN10) != 0)) {
         _streamConfig.supportedVideoFormats |= VIDEO_FORMAT_AV1_MAIN10;
     }
 #endif
@@ -1010,11 +1097,21 @@ static NSMutableSet* hostList;
     };
     bridge.pauseDiscovery = ^{   // Блокирующий вызов; FHAutoPair вызывает его вне главного потока
         MainFrameViewController* m = weakMain;
+        if (m == nil) return;
+        @synchronized(m) {
+            m->_fogHubDiscoveryPaused = YES;
+        }
         [m->_discMan stopDiscoveryBlocking];
     };
     bridge.resumeDiscovery = ^{
         MainFrameViewController* m = weakMain;
-        if (m != nil && !m->_background) [m->_discMan startDiscovery];
+        if (m == nil) return;
+        BOOL activePair = NO;
+        @synchronized(m) {
+            m->_fogHubDiscoveryPaused = NO;
+            activePair = (m->_activePairManager != nil);
+        }
+        if (!m->_background && !activePair) [m->_discMan startDiscovery];
     };
     bridge.hostPaired = ^(TemporaryHost* host) {
         MainFrameViewController* m = weakMain;
@@ -1023,8 +1120,21 @@ static NSMutableSet* hostList;
         [[[DataManager alloc] init] updateHost:host];
         [m updateHosts];
     };
+    bridge.cancelPendingPair = ^{
+        MainFrameViewController* m = weakMain;
+        if (m == nil) return;
+        m->_pairCancelledByUser = YES;
+        m->_pairDeferredToFogHub = NO;
+        [m cancelActivePairing];
+        BOOL paused = NO;
+        @synchronized(m) { paused = m->_fogHubDiscoveryPaused; }
+        if (!m->_background && !paused) [m->_discMan startDiscovery];
+        if (m->_selectedHost != nil && m->_selectedHost.pairState != PairStatePaired) {
+            [m showHostSelectionView];
+        }
+    };
     // Открывает список приложений ПК прямо из FogHub: закрываем весь стек модальных экранов FogHub от корня окна,
-    // чтобы экран списка приложений не оказался скрытым под листом FogHub, и запускаем обычный hostClicked.
+    // чтобы экран списка приложений не оказался скрытым под листом FogHub, и запускаем явный запрос serverinfo.
     bridge.openHost = ^(TemporaryHost* host) {
         MainFrameViewController* m = weakMain;
         if (m == nil || host == nil) return;
@@ -1033,13 +1143,15 @@ static NSMutableSet* hostList;
         for (UIViewController* vc = root.presentedViewController; vc != nil; vc = vc.presentedViewController) depth++;
         [[FHDiagLog shared] add:@"moonlight" text:[NSString stringWithFormat:@"Открыть ПК «%@»: закрываю экранов FogHub: %lu, затем список приложений",
                                                    host.name ?: @"?", (unsigned long)depth]];
+        m->_openingHostFromFogHub = YES;
         void (^open)(void) = ^{
             MainFrameViewController* m2 = weakMain;
             if (m2 == nil) return;
+            m2->_openingHostFromFogHub = NO;
             if (m2.navigationController.topViewController != m2) [m2.navigationController popToViewController:m2 animated:NO];
-            [[FHDiagLog shared] add:@"moonlight" text:[NSString stringWithFormat:@"hostClicked «%@» (state %d, pair %d, apps %lu)",
+            [[FHDiagLog shared] add:@"moonlight" text:[NSString stringWithFormat:@"openHostFromFogHub «%@» (state %d, pair %d, apps %lu)",
                                                        host.name ?: @"?", (int)host.state, (int)host.pairState, (unsigned long)host.appList.count]];
-            [m2 hostClicked:host view:nil];
+            [m2 openHostFromFogHub:host];
         };
         if (root.presentedViewController != nil) [root dismissViewControllerAnimated:YES completion:open];
         else open();
@@ -1047,6 +1159,71 @@ static NSMutableSet* hostList;
     bridge.hostForAddress = ^TemporaryHost*(NSString* address) {
         return [weakMain fhHostForAddress:address];
     };
+}
+
+- (void)openHostFromFogHub:(TemporaryHost*)host {
+    if (host == nil) return;
+    Log(LOG_D, @"Opening FogHub host: %@", host.name);
+    _selectedHost = host;
+    [self updateTitle];
+    [self enableUpButton];
+    [self disableNavigation];
+
+    if (host.state == StateOnline && host.pairState == PairStatePaired && host.serverCert != nil && host.appList.count > 0) {
+        [self alreadyPaired];
+        return;
+    }
+
+    [self showLoadingFrame:^{
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            HttpManager* hMan = [[HttpManager alloc] initWithHost:host];
+            ServerInfoResponse* serverInfoResp = [[ServerInfoResponse alloc] init];
+
+            [self->_discMan pauseDiscoveryForHost:host];
+            [hMan executeRequestSynchronously:[HttpRequest requestForResponse:serverInfoResp
+                                                                withUrlRequest:[hMan newServerInfoRequest:false]
+                                                                 fallbackError:401
+                                                               fallbackRequest:[hMan newHttpServerInfoRequest]]];
+            [self->_discMan resumeDiscoveryForHost:host];
+
+            if (![serverInfoResp isStatusOk]) {
+                Log(LOG_W, @"Failed to get server info for FogHub host: %@", serverInfoResp.statusMessage);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (host != self->_selectedHost) {
+                        [self hideLoadingFrame:nil];
+                        return;
+                    }
+                    UIAlertController* errAlert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
+                                                                                      message:serverInfoResp.statusMessage
+                                                                               preferredStyle:UIAlertControllerStyleAlert];
+                    [Utils addHelpOptionToDialog:errAlert];
+                    [errAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [self hideLoadingFrame:^{
+                        [self showHostSelectionView];
+                        [[self activeViewController] presentViewController:errAlert animated:YES completion:nil];
+                    }];
+                    host.state = StateOffline;
+                });
+                return;
+            }
+
+            host.state = StateOnline;
+            [serverInfoResp populateHost:host];
+            if (host.pairState == PairStatePaired && host.serverCert != nil) {
+                Log(LOG_I, @"Already Paired (FogHub openHost)");
+                [self alreadyPaired];
+            } else {
+                Log(LOG_I, @"Trying to pair (FogHub openHost)");
+                [self->_discMan stopDiscoveryBlocking];
+                PairManager* pMan = [[PairManager alloc] initWithManager:hMan clientCert:self->_clientCert callback:self];
+                @synchronized(self) {
+                    self->_pairCancelledByUser = NO;
+                    self->_activePairManager = pMan;
+                }
+                [self->_opQueue addOperation:pMan];
+            }
+        });
+    }];
 }
 #endif
 
@@ -1073,10 +1250,19 @@ static NSMutableSet* hostList;
     [FHActions setAddHostHandler:^(NSString* address) {
         MainFrameViewController* strongMain = weakMain;
         if (strongMain == nil) return;
-        if (strongMain.presentedViewController != nil) {
-            [strongMain dismissViewControllerAnimated:YES completion:^{ [strongMain addHostWithAddress:address]; }];
+        void (^runAdd)(void) = ^{
+            MainFrameViewController* s = weakMain;
+            if (s == nil) return;
+            if (s.presentedViewController != nil) {
+                [s dismissViewControllerAnimated:YES completion:^{ [s addHostWithAddress:address]; }];
+            } else {
+                [s addHostWithAddress:address];
+            }
+        };
+        if ([strongMain->_loadingFrame isShown]) {
+            [strongMain hideLoadingFrame:runAdd];
         } else {
-            [strongMain addHostWithAddress:address];
+            runAdd();
         }
     }];
     
@@ -1180,7 +1366,13 @@ static NSMutableSet* hostList;
 
 -(void)beginForegroundRefresh
 {
-    if (!_background) {
+    BOOL pairingPaused = NO;
+    BOOL activePair = NO;
+    @synchronized(self) {
+        pairingPaused = _fogHubDiscoveryPaused;
+        activePair = (_activePairManager != nil);
+    }
+    if (!_background && !pairingPaused && !activePair && !_openingHostFromFogHub) {
         // This will kick off box art caching
         [self updateHosts];
         
@@ -1429,13 +1621,20 @@ static NSMutableSet* hostList;
     UIImage* boxArt;
     
     NSData* imageData = [NSData dataWithContentsOfFile:[AppAssetManager boxArtPathForApp:app]];
-    if (imageData == nil) {
-        // No box art on disk
+    if (imageData.length == 0) {
+        // No box art on disk (or empty/corrupt file)
         return nil;
     }
     
     CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)imageData, NULL);
+    if (source == NULL) {
+        return nil;
+    }
     CGImageRef cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil);
+    if (cgImage == NULL) {
+        CFRelease(source);
+        return nil;
+    }
     
     size_t width = CGImageGetWidth(cgImage);
     size_t height = CGImageGetHeight(cgImage);
@@ -1444,10 +1643,21 @@ static NSMutableSet* hostList;
     CGContextRef imageContext =  CGBitmapContextCreate(NULL, width, height, 8, width * 4, colorSpace,
                                                        kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     CGColorSpaceRelease(colorSpace);
+    if (imageContext == NULL) {
+        CGImageRelease(cgImage);
+        CFRelease(source);
+        return nil;
+    }
 
     CGContextDrawImage(imageContext, CGRectMake(0, 0, width, height), cgImage);
     
     CGImageRef outputImage = CGBitmapContextCreateImage(imageContext);
+    if (outputImage == NULL) {
+        CGContextRelease(imageContext);
+        CGImageRelease(cgImage);
+        CFRelease(source);
+        return nil;
+    }
 
     boxArt = [UIImage imageWithCGImage:outputImage];
     

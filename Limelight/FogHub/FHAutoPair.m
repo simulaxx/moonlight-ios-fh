@@ -2,9 +2,12 @@
 //  FHAutoPair.m
 //  Moonlight (форк FogHub)
 //
+//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//
 
 #import "FHAutoPair.h"
 #import "FHBookingFlow.h"
+#import "FHBookingConfirmViewController.h"
 #import "FHClient.h"
 #import "FHKeychain.h"
 #import "FHActions.h"
@@ -12,14 +15,13 @@
 #import "HttpManager.h"
 #import "HttpRequest.h"
 #import "ServerInfoResponse.h"
-#import "FHParser.h"
 #import "TemporaryHost.h"
 #import "FHDiagLog.h"
 #import "FHLogViewController.h"
 
 static const NSTimeInterval kPostDelayAfterPairRequest = 1.5;   // Даём запросу getservercert дойти до Sunshine перед бронью
 static const NSTimeInterval kPairWatchdog = 60;                 // Таймаут ожидания сопряжения после брони
-static const NSTimeInterval kResumeWatchdog = 90;               // Таймаут при «Продолжить» (сайт обещает ~30 с до доступности ПК)
+static const NSTimeInterval kResumeWatchdog = 90;               // Таймаут при «Продолжить» (сервер обещает ~30 с до доступности ПК)
 static const NSTimeInterval kResumePollInterval = 3;
 
 @implementation FHMoonlightBridge
@@ -52,6 +54,7 @@ static const NSTimeInterval kResumePollInterval = 3;
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
+    self.navigationItem.hidesBackButton = YES;
     self.buttonActions = [NSMutableArray array];
     self.titleLabel = [self label:[UIFont preferredFontForTextStyle:UIFontTextStyleTitle2] color:[UIColor labelColor]];
     self.spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
@@ -59,6 +62,7 @@ static const NSTimeInterval kResumePollInterval = 3;
     self.pinLabel = [self label:[UIFont monospacedDigitSystemFontOfSize:28 weight:UIFontWeightSemibold] color:[UIColor secondaryLabelColor]];
     self.stepsLabel = [self label:[UIFont preferredFontForTextStyle:UIFontTextStyleBody] color:[UIColor labelColor]];
     self.stepsLabel.textAlignment = NSTextAlignmentLeft;
+    self.stepsLabel.hidden = YES;
     self.messageLabel = [self label:[UIFont preferredFontForTextStyle:UIFontTextStyleFootnote] color:[UIColor secondaryLabelColor]];
     self.buttonStack = [UIStackView new];
     self.buttonStack.axis = UILayoutConstraintAxisVertical;
@@ -83,6 +87,7 @@ static const NSTimeInterval kResumePollInterval = 3;
         [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-24],
     ]];
     self.modalInPresentation = YES;   // Не даём смахнуть экран, пока может идти списание
+    self.navigationController.modalInPresentation = YES;
 }
 
 - (void)showButtons:(NSArray<NSArray *> *)specs {   // Элементы вида @[заголовок, @(стиль), обработчик]
@@ -105,7 +110,14 @@ static const NSTimeInterval kResumePollInterval = 3;
     }
 }
 
+- (void)setButtonsEnabled:(BOOL)enabled {
+    for (UIView *v in self.buttonStack.arrangedSubviews) {
+        if ([v isKindOfClass:[UIButton class]]) ((UIButton *)v).enabled = enabled;
+    }
+}
+
 - (void)tapped:(UIButton *)b {
+    if (!b.enabled) return;
     if ((NSUInteger)b.tag < self.buttonActions.count) self.buttonActions[b.tag]();
 }
 
@@ -116,12 +128,12 @@ static const NSTimeInterval kResumePollInterval = 3;
 @interface FHAutoPair () <PairCallback>
 @property (nonatomic) NSInteger pcId;
 @property (nonatomic, copy) NSString *name;
+@property (nonatomic, strong, nullable) NSNumber *gameId;
 @property (nonatomic, strong) FHBookingFlow *flow;
-@property (nonatomic, copy) NSString *csrf;
-@property (nonatomic, strong) FHPlayForm *form;         // Форма /pc/play, из которой собирается POST брони
-@property (nonatomic, strong) FHPlayForm *resumeForm;   // Вариант «Продолжить», если сайт показал его первым
-@property (nonatomic) BOOL bonusAsked;
-@property (nonatomic) BOOL useBonus;                    // Отправлять Pc[use_bonus]=1 (списать минуты), если сайт дал такой выбор
+@property (nonatomic, strong) FHPlayInfo *initialPlayInfo;
+@property (nonatomic, strong) FHPlayInfo *currentPlayInfo;
+@property (nonatomic) BOOL useBonus;
+@property (nonatomic) BOOL insecure;
 @property (nonatomic, strong) TemporaryHost *host;
 @property (nonatomic, strong) NSOperationQueue *opQueue;
 @property (nonatomic, weak) FHPairProgressViewController *ui;
@@ -131,15 +143,27 @@ static const NSTimeInterval kResumePollInterval = 3;
 @property (nonatomic, copy) void (^completion)(BOOL);
 @property (nonatomic) BOOL completionCalled;
 @property (nonatomic) BOOL savedHost;
+@property (nonatomic) BOOL recheckInProgress;
+@property (nonatomic) BOOL endSessionInProgress;
+@property (nonatomic, copy, nullable) NSString *actionNote;
 @end
 
 @implementation FHAutoPair
 
 + (void)confirmAndRunForPcId:(NSInteger)pcId name:(NSString *)name price:(NSInteger)price
                         from:(UIViewController *)vc completion:(void (^)(BOOL))completion {
-    if (![FHKeychain hasCredentials] && ![FHClient shared].loggedIn) {
+    [self confirmAndRunForPcId:pcId name:name gameId:nil priceKopecks:(int64_t)price * 100 from:vc completion:completion];
+}
+
++ (void)confirmAndRunForPcId:(NSInteger)pcId
+                        name:(NSString *)name
+                      gameId:(NSNumber *)gameId
+                priceKopecks:(int64_t)priceKopecks
+                        from:(UIViewController *)vc
+                  completion:(void (^)(BOOL))completion {
+    if (![FHClient shared].hasStoredAuth) {
         [FHActions presentLoginFrom:vc completion:^(BOOL ok) {
-            if (ok) [self confirmAndRunForPcId:pcId name:name price:price from:vc completion:completion];
+            if (ok) [self confirmAndRunForPcId:pcId name:name gameId:gameId priceKopecks:priceKopecks from:vc completion:completion];
             else if (completion) completion(NO);
         }];
         return;
@@ -149,23 +173,46 @@ static const NSTimeInterval kResumePollInterval = 3;
         if (completion) completion(NO);
         return;
     }
+
     NSString *title = name.length ? name : [NSString stringWithFormat:@"ПК #%ld", (long)pcId];
-    NSString *priceText = price > 0 ? [NSString stringWithFormat:@"%ld ₽/час", (long)price] : @"по тарифу ПК";
-    NSString *msg = [NSString stringWithFormat:@"%@ · %@\n\nПриложение само добавит ПК в Moonlight, начнёт сопряжение и отправит PIN вместе с бронью. "
-                     "С момента брони идёт платная сессия (баланс FogHub). Если сопряжение не получится, предложу сразу завершить сессию.",
-                     title, priceText];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Забронировать и подключить?" message:msg preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
-        if (completion) completion(NO);
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Забронировать" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
-        FHAutoPair *run = [FHAutoPair new];
-        run.pcId = pcId;
-        run.name = title;
-        run.completion = completion;
-        [run presentFrom:vc];
-    }]];
-    [vc presentViewController:a animated:YES completion:nil];
+    UIAlertController *loading = [UIAlertController alertControllerWithTitle:title
+                                                                     message:@"Читаю параметры запуска…"
+                                                              preferredStyle:UIAlertControllerStyleAlert];
+    [vc presentViewController:loading animated:YES completion:^{
+        // Читаем только GET /gamer/pc/play (баланс не списывается, сессия не создаётся).
+        [[FHClient shared] fetchPlayInfoForPc:pcId gameId:gameId resume:YES completion:^(FHPlayInfo *info, NSError *err) {
+            [loading dismissViewControllerAnimated:YES completion:^{
+                if (err || !info) {
+                    [FHActions showError:err.localizedDescription ?: @"Не удалось получить параметры запуска" from:vc];
+                    if (completion) completion(NO);
+                    return;
+                }
+                FHBookingConfirmViewController *confirmVC = [[FHBookingConfirmViewController alloc] initWithPlayInfo:info
+                                                                                                                pcId:pcId
+                                                                                                              pcName:title
+                                                                                                       manualPinMode:NO
+                                                                                                          initialPin:nil];
+                confirmVC.onCancel = ^{
+                    if (completion) completion(NO);
+                };
+                confirmVC.onConfirm = ^(BOOL useBonus, BOOL insecure, NSString *pin, UINavigationController *nav) {
+                    FHAutoPair *run = [FHAutoPair new];
+                    run.pcId = pcId;
+                    run.name = info.pc.name.length ? info.pc.name : title;
+                    run.gameId = gameId ?: (info.gameId > 0 ? @(info.gameId) : nil);
+                    run.initialPlayInfo = info;
+                    run.currentPlayInfo = info;
+                    run.useBonus = useBonus;
+                    run.insecure = insecure;
+                    run.completion = completion;
+                    [run presentInNavigationController:nav fallbackPresenter:vc];
+                };
+                UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:confirmVC];
+                nav.modalPresentationStyle = UIModalPresentationFormSheet;
+                [vc presentViewController:nav animated:YES completion:nil];
+            }];
+        }];
+    }];
 }
 
 - (instancetype)init {
@@ -177,15 +224,31 @@ static const NSTimeInterval kResumePollInterval = 3;
     return self;
 }
 
-- (void)presentFrom:(UIViewController *)vc {
-    [[FHDiagLog shared] add:@"pair" text:[NSString stringWithFormat:@"=== Бронь+сопряжение, ПК %ld «%@»; %@", (long)self.pcId, self.name, [FHLogViewController appVersionLine]]];
+- (void)dealloc {
+    [_opQueue cancelAllOperations];
+    if (_discoveryPaused && [FHMoonlightBridge shared].resumeDiscovery) {
+        void (^resume)(void) = [FHMoonlightBridge shared].resumeDiscovery;
+        dispatch_async(dispatch_get_main_queue(), resume);
+    }
+}
+
+- (void)presentInNavigationController:(UINavigationController *)nav fallbackPresenter:(UIViewController *)vc {
+    [[FHDiagLog shared] add:@"pair" text:[NSString stringWithFormat:@"=== Бронь+сопряжение (API), ПК %ld «%@»; %@", (long)self.pcId, self.name, [FHLogViewController appVersionLine]]];
     FHPairProgressViewController *p = [FHPairProgressViewController new];
     p.keepAlive = self;
-    p.modalPresentationStyle = UIModalPresentationFormSheet;
     self.ui = p;
-    [vc presentViewController:p animated:YES completion:^{
+    if (nav) {
+        [nav setViewControllers:@[p] animated:YES];
+        nav.modalInPresentation = YES;
         [self perform:[self.flow start]];
-    }];
+    } else {
+        UINavigationController *newNav = [[UINavigationController alloc] initWithRootViewController:p];
+        newNav.modalPresentationStyle = UIModalPresentationFormSheet;
+        newNav.modalInPresentation = YES;
+        [vc presentViewController:newNav animated:YES completion:^{
+            [self perform:[self.flow start]];
+        }];
+    }
 }
 
 #pragma mark - Интерфейс
@@ -203,34 +266,41 @@ static const NSTimeInterval kResumePollInterval = 3;
 
 - (void)render {
     FHPairProgressViewController *p = self.ui;
-    if (!p) return;
+    if (!p || self.flow.sessionEnded) return;
     [p loadViewIfNeeded];
     FHFlowState s = self.flow.state;
     BOOL terminal = (s == FHFlowDone || s == FHFlowFailedNotBooked || s == FHFlowFailedBooked || s == FHFlowOutcomeUnknown);
+    BOOL busyAction = self.recheckInProgress || self.endSessionInProgress;
+    p.title = s == FHFlowDone ? self.name : @"Подключение";
     p.titleLabel.text = s == FHFlowDone ? [NSString stringWithFormat:@"✅ %@ готов", self.name] : [FHBookingFlow titleForState:s];
-    p.spinner.hidden = terminal;
+    p.spinner.hidden = terminal && !busyAction;
+    if (!p.spinner.hidden) [p.spinner startAnimating];
     p.pinLabel.text = (self.flow.pin && !self.flow.hostWasAlreadyPaired && !terminal) ? [NSString stringWithFormat:@"PIN %@", self.flow.pin] : nil;
     p.pinLabel.hidden = p.pinLabel.text == nil;
-    p.stepsLabel.text = [self.log componentsJoinedByString:@"\n"];
     NSString *note = nil;
     switch (s) {
         case FHFlowFailedNotBooked:
             note = self.flow.bookingPosts == 0
                 ? [NSString stringWithFormat:@"%@\n\nЗапрос брони не отправлялся, оплаты не было.", self.flow.message ?: @""]
-                : [NSString stringWithFormat:@"Сайт не создал сессию.\n%@", self.flow.message ?: @""];
+                : [NSString stringWithFormat:@"Сервер не создал сессию.\n%@", self.flow.message ?: @""];
             break;
         case FHFlowOutcomeUnknown:
             note = [NSString stringWithFormat:@"%@\n\nНе удалось доказать, началась ли сессия. Проверьте список сессий; если сессия идёт и не нужна - завершите её.", self.flow.message ?: @""];
             break;
         case FHFlowFailedBooked: note = [NSString stringWithFormat:@"%@\n\nСессия на FogHub уже идёт и тратит баланс. Завершите её, если не будете играть.", self.flow.message ?: @""]; break;
-        case FHFlowBooking: note = @"Не закрывайте экран: отправлена бронь, жду ответа сайта."; break;
-        case FHFlowWaitingForPair: note = self.flow.resumeMode ? @"Не закрывайте экран: идёт платная сессия, жду, пока ПК станет доступен (сайт обещает ~30 с)."
+        case FHFlowBooking: note = @"Не закрывайте экран: отправлена бронь, жду ответа сервера."; break;
+        case FHFlowWaitingForPair: note = self.flow.resumeMode ? @"Не закрывайте экран: идёт платная сессия, жду, пока ПК станет доступен (~30 с)."
                                                                : @"Не закрывайте экран: идёт платная сессия, жду сопряжения."; break;
-        case FHFlowDone: note = @"ПК сохранён в Moonlight как сопряжённый. «Открыть ПК» - сразу список приложений."; break;
+        case FHFlowDone: note = @"ПК сохранён в Moonlight как сопряжённый. «Открыть ПК» - сразу список приложений. «Закрыть» не завершает сессию."; break;
         default: note = @"До брони ничего не списывается."; break;
     }
-    p.messageLabel.text = note;
+    if (self.actionNote.length > 0) {
+        p.messageLabel.text = [NSString stringWithFormat:@"%@\n\n%@", self.actionNote, note ?: @""];
+    } else {
+        p.messageLabel.text = note;
+    }
     p.modalInPresentation = !terminal;
+    p.navigationController.modalInPresentation = !terminal;
 
     __weak FHAutoPair *weakSelf = self;
     __weak FHPairProgressViewController *weakP = p;
@@ -238,11 +308,11 @@ static const NSTimeInterval kResumePollInterval = 3;
     if (s == FHFlowDone) {
         [p showButtons:@[
             @[@"Открыть ПК", @1, ^{
-                // Сразу к списку приложений ПК; мост закрывает все модальные экраны FogHub разом.
                 TemporaryHost *h = weakSelf.host;
                 if (h && [FHMoonlightBridge shared].openHost) [FHMoonlightBridge shared].openHost(h);
                 else [weakP dismissViewControllerAnimated:YES completion:nil];
             }],
+            @[@"Завершить сессию", @2, ^{ [weakSelf endSession]; }],
             @[@"Журнал", @0, ^{ [weakSelf showJournal]; }],
             @[@"Закрыть", @0, close],
         ]];
@@ -250,7 +320,7 @@ static const NSTimeInterval kResumePollInterval = 3;
         [p showButtons:@[
             @[@"Завершить сессию", @2, ^{ [weakSelf endSession]; }],
             @[@"Открыть сайт FogHub", @0, ^{
-                [[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://foghub.ru/session/list"] options:@{} completionHandler:nil];
+                [[UIApplication sharedApplication] openURL:[NSURL URLWithString:[NSString stringWithFormat:@"%@/session/list", FHBaseURL]] options:@{} completionHandler:nil];
             }],
             @[@"Журнал", @0, ^{ [weakSelf showJournal]; }],
             @[@"Оставить сессию", @0, close],
@@ -260,16 +330,29 @@ static const NSTimeInterval kResumePollInterval = 3;
             @[@"Проверить ещё раз", @1, ^{ [weakSelf recheckSession]; }],
             @[@"Завершить сессию, если идёт", @2, ^{ [weakSelf endSession]; }],
             @[@"Открыть сессии на сайте", @0, ^{
-                [[UIApplication sharedApplication] openURL:[NSURL URLWithString:@"https://foghub.ru/session/list"] options:@{} completionHandler:nil];
+                [[UIApplication sharedApplication] openURL:[NSURL URLWithString:[NSString stringWithFormat:@"%@/session/list", FHBaseURL]] options:@{} completionHandler:nil];
             }],
             @[@"Журнал", @0, ^{ [weakSelf showJournal]; }],
             @[@"Закрыть", @0, close],
         ]];
     } else if (s == FHFlowFailedNotBooked) {
         [p showButtons:@[ @[@"Журнал", @0, ^{ [weakSelf showJournal]; }], @[@"Закрыть", @0, close] ]];
+    } else if (self.flow.bookingPosts == 0 && (s == FHFlowResolvingAddress || s == FHFlowAddingHost || s == FHFlowStartingPairing)) {
+        [p showButtons:@[ @[@"Отмена", @0, ^{ [weakSelf cancelBeforeBooking]; }] ]];
     } else {
         [p showButtons:@[]];
     }
+    [p setButtonsEnabled:!busyAction];
+}
+
+- (void)cancelBeforeBooking {
+    if (self.flow.bookingPosts > 0 || self.flow.state == FHFlowBooking) return;
+    self.watchdogToken++;
+    [self.opQueue cancelAllOperations];
+    [self resumeDiscoveryIfNeeded];
+    [self.flow cancelBeforeBooking];
+    [self finishWithBooked:NO];
+    [self.ui dismissViewControllerAnimated:YES completion:nil];
 }
 
 - (void)finishWithBooked:(BOOL)booked {
@@ -287,32 +370,63 @@ static const NSTimeInterval kResumePollInterval = 3;
         case FHFlowActionNone:
             break;
 
-        case FHFlowActionFetchPlayForm: {
-            // Пишем только в журнал, не выводим отдельной строкой на экран прогресса
-            [[FHDiagLog shared] add:@"pair" text:[NSString stringWithFormat:@"ПК %ld: • Читаю форму игры (без брони)…", (long)self.pcId]];
-            [[FHClient shared] fetchPlayFormInfo:self.pcId resumeOff:NO completion:^(FHPlayForm *form, NSError *err) {
-                [weakSelf formLoaded:form error:err];
-            }];
+        case FHFlowActionPrepare: {
+            [self prepareAddressAndRoute];
             break;
         }
 
-        case FHFlowActionFetchFullPlayForm: {
-            [self step:@"• Этот ПК ещё не сопряжён с приложением: беру обычную форму с PIN (ссылка сайта «подключите его снова», без брони)…"];
-            [[FHClient shared] fetchPlayFormInfo:self.pcId resumeOff:YES completion:^(FHPlayForm *form, NSError *err) {
-                [weakSelf formLoaded:form error:err];
+        case FHFlowActionFetchFullPlayInfo: {
+            [self step:@"• Этот ПК ещё не сопряжён с приложением: запрашиваю параметры для входа по PIN (resume=false, без брони)…"];
+            [[FHClient shared] fetchPlayInfoForPc:self.pcId gameId:self.gameId resume:NO completion:^(FHPlayInfo *info, NSError *err) {
+                FHAutoPair *s = weakSelf;
+                if (!s || s.flow.state != FHFlowResolvingAddress) return;
+                if (err || !info) {
+                    [s perform:[s.flow playInfoReadyWithAddress:nil error:err.localizedDescription ?: @"Не удалось получить параметры запуска с PIN"]];
+                    return;
+                }
+                s.currentPlayInfo = info;
+                void (^finishWithAddress)(NSString *, BOOL, NSError *) = ^(NSString *rawAddr, BOOL fromApi, NSError *addrErr) {
+                    FHAutoPair *s2 = weakSelf;
+                    if (!s2 || s2.flow.state != FHFlowResolvingAddress) return;
+                    NSString *addr = [FHAutoPair normalizedPlainAddress:rawAddr];
+                    if (addr.length) {
+                        [s2 step:[NSString stringWithFormat:(fromApi ? @"• Адрес Moonlight (API): %@" : @"• Адрес Moonlight: %@"), addr]];
+                    }
+                    if (info.resume && !info.requiresPin) {
+                        [s2 perform:[s2.flow resumeOffered:addr pairedHere:NO]];
+                        return;
+                    }
+                    [s2 perform:[s2.flow playInfoReadyWithAddress:addr error:addrErr.localizedDescription]];
+                };
+                NSString *apiAddr = [FHAutoPair normalizedPlainAddress:info.urlMoonlight];
+                if (apiAddr.length) {
+                    [[FHClient shared] rememberMoonlightAddress:apiAddr forPc:s.pcId];
+                    finishWithAddress(apiAddr, YES, nil);
+                } else {
+                    [[FHClient shared] resolveMoonlightAddressForPc:s.pcId completion:^(NSString *addr, NSError *addrErr) {
+                        finishWithAddress(addr, NO, addrErr);
+                    }];
+                }
             }];
             break;
         }
 
         case FHFlowActionPostResume: {
-            [self step:[NSString stringWithFormat:@"• Нажимаю «Продолжить» на сайте (бронь, %@)…", self.useBonus ? @"списываю бонусные минуты" : @"бонусные минуты накапливаются"]];
-            [self postForm:self.form pin:nil];
+            [self step:[NSString stringWithFormat:@"• Запускаю «Продолжить» (POST /gamer/pc/play, resume=true, %@%@)…",
+                        self.useBonus ? @"списание бонусов" : @"бонусы накапливаются",
+                        self.insecure ? @", insecure" : @""]];
+            [self postPlayWithResume:YES pin:nil];
             break;
         }
 
         case FHFlowActionAddHost: {
+            NSString *addr = self.flow.address ?: @"";
+            if (addr.length == 0) {
+                [self perform:[self.flow hostAdded:NO error:@"Нет адреса Moonlight"]];
+                break;
+            }
             [self step:@"• Проверяю ПК (serverinfo) и добавляю в Moonlight…"];
-            [FHMoonlightBridge shared].discover(self.flow.address, ^(TemporaryHost *host, NSString *error) {
+            [FHMoonlightBridge shared].discover(addr, ^(TemporaryHost *host, NSString *error) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     FHAutoPair *s = weakSelf; if (!s) return;
                     s.host = host;
@@ -330,18 +444,37 @@ static const NSTimeInterval kResumePollInterval = 3;
             self.discoveryPaused = (pause != nil);
             HttpManager *hMan = [[HttpManager alloc] initWithHost:self.host];
             PairManager *pMan = [[PairManager alloc] initWithManager:hMan clientCert:[FHMoonlightBridge shared].clientCert callback:self];
-            NSOperationQueue *q = self.opQueue;
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 if (pause) pause();
-                [q addOperation:pMan];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    FHAutoPair *s = weakSelf;
+                    if (!s) {
+                        if (pause && [FHMoonlightBridge shared].resumeDiscovery) [FHMoonlightBridge shared].resumeDiscovery();
+                        return;
+                    }
+                    if (s.flow.state != FHFlowStartingPairing) {
+                        if (pause) s.discoveryPaused = YES;
+                        [s resumeDiscoveryIfNeeded];
+                        return;
+                    }
+                    [s.opQueue addOperation:pMan];
+                });
             });
             break;
         }
 
         case FHFlowActionPostBooking: {
-            if (self.form.resume) [self step:[NSString stringWithFormat:@"• Нажимаю «Продолжить» на сайте (бронь, %@)…", self.useBonus ? @"списываю бонусные минуты" : @"бонусные минуты накапливаются"]];
-            else [self step:self.flow.hostWasAlreadyPaired ? @"• ПК уже сопряжён. Бронирую…" : [NSString stringWithFormat:@"• Бронирую и передаю PIN %@…", self.flow.pin]];
-            [self postForm:self.form pin:(self.form.resume ? nil : self.flow.pin)];
+            if (self.flow.resumeMode) {
+                [self step:[NSString stringWithFormat:@"• Запускаю «Продолжить» (resume=true, %@%@)…",
+                            self.useBonus ? @"списание бонусов" : @"бонусы накапливаются",
+                            self.insecure ? @", insecure" : @""]];
+                [self postPlayWithResume:YES pin:nil];
+            } else {
+                [self step:self.flow.hostWasAlreadyPaired
+                    ? @"• ПК уже сопряжён. Отправляю бронь…"
+                    : [NSString stringWithFormat:@"• Бронирую и передаю PIN %@…", self.flow.pin]];
+                [self postPlayWithResume:NO pin:self.flow.pin];
+            }
             break;
         }
 
@@ -353,7 +486,7 @@ static const NSTimeInterval kResumePollInterval = 3;
                 [s perform:[s.flow watchdogFired]];
             });
             if (self.flow.resumeMode) {
-                [self step:@"• Сайт обещает доступ к ПК примерно через 30 с - проверяю каждые 3 с…"];
+                [self step:@"• Ожидаю готовность ПК (~30 с) - проверяю каждые 3 с…"];
                 [self pollHostReady:token];
             }
             break;
@@ -365,118 +498,138 @@ static const NSTimeInterval kResumePollInterval = 3;
             break;
         }
     }
-    if (self.flow.state == FHFlowFailedNotBooked) [self finishWithBooked:NO];
-    // Если хост уже был сопряжён, SavePairedHost не вызывается, но список на главном экране нужно обновить
-    if (self.flow.state == FHFlowDone) [self savePairedHostOnce];
+    if (self.flow.state == FHFlowFailedNotBooked) {
+        [self.opQueue cancelAllOperations];
+        [self resumeDiscoveryIfNeeded];
+        [self finishWithBooked:NO];
+    } else if (self.flow.state == FHFlowFailedBooked) {
+        [self.opQueue cancelAllOperations];
+        [self resumeDiscoveryIfNeeded];
+    } else if (self.flow.state == FHFlowDone) {
+        [self savePairedHostOnce];
+    }
 }
 
-#pragma mark - Форма, выбор бонусов и POST брони
+#pragma mark - Подготовка адреса и отправка POST /gamer/pc/play
 
-- (void)formLoaded:(FHPlayForm *)form error:(NSError *)err {
-    if (!form || err) {
-        [self perform:[self.flow playFormLoaded:nil error:err.localizedDescription ?: @"Форма брони не пришла"]];
-        return;
-    }
-    self.form = form;
-    self.csrf = form.csrf;
-    if (form.resume) self.resumeForm = form;
-    if (form.resume) [self step:@"• Сайт: «Вы уже играли на этом ПК» - форма «Продолжить» (без PIN)"];
-    else if (form.moonlightURL) [self step:[NSString stringWithFormat:@"• Адрес Moonlight: %@", [FHActions plainAddress:form.moonlightURL]]];
-    if (form.bonusOffered && !self.bonusAsked) {
-        self.bonusAsked = YES;
-        [self askBonus:form then:^{ [self continueWithForm:form]; }];
-        return;
-    }
-    if (!form.bonusOffered) {
-        self.useBonus = NO;   // Если выбора на странице нет, бонусные минуты всегда накапливаются
-        if (!self.bonusAsked) [self step:@"• Бонусные минуты: накапливаются (выбора на сайте нет)"];
-        self.bonusAsked = YES;
-    }
-    [self continueWithForm:form];
++ (nullable NSString *)normalizedPlainAddress:(nullable NSString *)raw {
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    if (trimmed.length == 0) return nil;
+    NSString *plain = [FHActions plainAddress:trimmed];
+    return plain.length > 0 ? plain : nil;
 }
 
-- (void)askBonus:(FHPlayForm *)form then:(void (^)(void))next {
-    FHPairProgressViewController *p = self.ui;
-    if (!p) { self.useBonus = NO; next(); return; }
-    NSString *spend = form.bonusLabel.length ? [NSString stringWithFormat:@"Списать бонусные минуты (%@)", form.bonusLabel] : @"Списать бонусные минуты";
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Бонусные минуты"
-                                                               message:@"Сайт предлагает выбор для этого ПК. По умолчанию минуты накапливаются."
-                                                        preferredStyle:UIAlertControllerStyleAlert];
+- (void)prepareAddressAndRoute {
+    FHPlayInfo *info = self.currentPlayInfo;
+    [self step:[NSString stringWithFormat:@"• Параметры API: %@; бонусы %ld мин (%@)%@",
+                (info.resume && !info.requiresPin) ? @"доступно «Продолжить»" : @"нужен PIN",
+                (long)info.bonusMinutes,
+                self.useBonus ? @"списать" : @"накапливать",
+                self.insecure ? @"; режим insecure" : @""]];
+
+    NSString *apiAddr = [FHAutoPair normalizedPlainAddress:info.urlMoonlight];
+    if (apiAddr.length) {
+        [[FHClient shared] rememberMoonlightAddress:apiAddr forPc:self.pcId];
+        [self step:[NSString stringWithFormat:@"• Адрес Moonlight (API): %@", apiAddr]];
+        [self continuePrepareWithAddress:apiAddr fromApi:YES error:nil];
+        return;
+    }
+
     __weak FHAutoPair *weakSelf = self;
-    void (^pick)(BOOL) = ^(BOOL use) {
-        FHAutoPair *s = weakSelf; if (!s) return;
-        s.useBonus = use;
-        [s step:use ? [NSString stringWithFormat:@"• Бонусные минуты: списать (%@)", form.bonusLabel ?: @"use_bonus=1"]
-                    : @"• Бонусные минуты: накапливать"];
-        next();
-    };
-    UIAlertAction *keep = [UIAlertAction actionWithTitle:@"Накапливать бонусные минуты" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { pick(NO); }];
-    [a addAction:keep];
-    [a addAction:[UIAlertAction actionWithTitle:spend style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { pick(YES); }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
-        FHAutoPair *s = weakSelf; if (!s) return;
-        [s perform:[s.flow playFormLoaded:nil error:@"Отменено"]];
-    }]];
-    a.preferredAction = keep;
-    [p presentViewController:a animated:YES completion:nil];
-}
-
-- (void)continueWithForm:(FHPlayForm *)form {
-    if (!form.resume) {
-        [self perform:[self.flow playFormLoaded:[FHActions plainAddress:form.moonlightURL] error:nil]];
-        return;
-    }
-    // В форме «Продолжить» нет адреса ПК: берём адрес с /pc/preview (веб-порт минус 1) и проверяем,
-    // сопряжён ли ПК в этом приложении. Если да, нажимаем «Продолжить»; если нет, берём форму с PIN (&resume=0).
-    __weak FHAutoPair *weakSelf = self;
-    void (^decide)(void) = ^{
-        FHAutoPair *s = weakSelf; if (!s) return;
-        NSString *addr = [[FHClient shared] bestMoonlightAddress:s.pcId];
-        TemporaryHost *h = (addr && [FHMoonlightBridge shared].hostForAddress) ? [FHMoonlightBridge shared].hostForAddress(addr) : nil;
-        BOOL paired = h != nil && h.pairState == PairStatePaired && h.serverCert != nil;
-        [s step:[NSString stringWithFormat:@"• Адрес по странице ПК: %@; в Moonlight %@", addr ?: @"не найден",
-                 !h ? @"такого ПК нет" : paired ? @"ПК уже сопряжён" : @"ПК есть, но не сопряжён"]];
-        if (paired || !addr || h || ![FHMoonlightBridge shared].discover) {
-            if (paired) s.host = h;
-            [s perform:[s.flow resumeOffered:addr pairedHere:paired]];
-            return;
-        }
-        // Если адрес не совпал (например, сменился порт), опрашиваем ПК через serverinfo.
-        [s step:@"• Ищу этот ПК среди сопряжённых (serverinfo)…"];
-        [FHMoonlightBridge shared].discover(addr, ^(TemporaryHost *found, NSString *error) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                FHAutoPair *s2 = weakSelf; if (!s2) return;
-                BOOL p2 = found != nil && found.pairState == PairStatePaired && found.serverCert != nil;
-                [s2 step:[NSString stringWithFormat:@"• %@", !found ? [NSString stringWithFormat:@"ПК не ответил (%@)", error ?: @"нет ответа"]
-                                                         : p2 ? @"ПК уже сопряжён с приложением" : @"ПК не сопряжён с приложением"]];
-                if (p2) s2.host = found;
-                [s2 perform:[s2.flow resumeOffered:addr pairedHere:p2]];
-            });
-        });
-    };
-    if ([[FHClient shared] previewMoonlightAddress:self.pcId] || [[FHClient shared] bestMoonlightAddress:self.pcId]) { decide(); return; }
-    [[FHClient shared] fetchPreview:self.pcId completion:^(FHPc *pc, NSArray *games, NSError *error) {
-        dispatch_async(dispatch_get_main_queue(), decide);
+    [[FHClient shared] resolveMoonlightAddressForPc:self.pcId completion:^(NSString *rawAddr, NSError *addrErr) {
+        FHAutoPair *s = weakSelf;
+        if (!s || s.flow.state != FHFlowResolvingAddress) return;
+        [s continuePrepareWithAddress:[FHAutoPair normalizedPlainAddress:rawAddr] fromApi:NO error:addrErr];
     }];
 }
 
-- (void)postForm:(FHPlayForm *)form pin:(NSString *)pin {
+- (void)continuePrepareWithAddress:(nullable NSString *)addr fromApi:(BOOL)fromApi error:(nullable NSError *)addrErr {
+    FHPlayInfo *info = self.currentPlayInfo;
+    if (!info.resume || info.requiresPin) {
+        if (!fromApi && addr.length) [self step:[NSString stringWithFormat:@"• Адрес Moonlight: %@", addr]];
+        [self perform:[self.flow playInfoReadyWithAddress:addr error:addrErr.localizedDescription]];
+        return;
+    }
+    // Режим «Продолжить» (resume=true): проверяем, сопряжён ли этот ПК на текущем устройстве.
+    if (!addr.length) {
+        [self perform:[self.flow resumeOffered:nil pairedHere:NO]];
+        return;
+    }
+    TemporaryHost *h = [FHMoonlightBridge shared].hostForAddress ? [FHMoonlightBridge shared].hostForAddress(addr) : nil;
+    BOOL paired = h != nil && h.pairState == PairStatePaired && h.serverCert != nil;
+    [self step:[NSString stringWithFormat:@"• Адрес ПК: %@; в Moonlight %@", addr,
+                !h ? @"такого ПК нет" : paired ? @"ПК уже сопряжён" : @"ПК есть, но не сопряжён"]];
+    if (paired || h || ![FHMoonlightBridge shared].discover) {
+        if (paired) self.host = h;
+        [self perform:[self.flow resumeOffered:addr pairedHere:paired]];
+        return;
+    }
+    [self step:@"• Ищу этот ПК среди сопряжённых (serverinfo)…"];
     __weak FHAutoPair *weakSelf = self;
-    [[FHClient shared] submitPlayForm:form pcId:self.pcId pin:pin useBonus:self.useBonus completion:^(FHBookingResult *r) {
+    [FHMoonlightBridge shared].discover(addr ?: @"", ^(TemporaryHost *found, NSString *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FHAutoPair *s2 = weakSelf;
+            if (!s2 || s2.flow.state != FHFlowResolvingAddress) return;
+            BOOL p2 = found != nil && found.pairState == PairStatePaired && found.serverCert != nil;
+            [s2 step:[NSString stringWithFormat:@"• %@", !found ? [NSString stringWithFormat:@"ПК не ответил (%@)", error ?: @"нет ответа"]
+                                                     : p2 ? @"ПК уже сопряжён с приложением" : @"ПК не сопряжён с приложением"]];
+            if (p2) s2.host = found;
+            [s2 perform:[s2.flow resumeOffered:addr pairedHere:p2]];
+        });
+    });
+}
+
+- (void)postPlayWithResume:(BOOL)useResume pin:(NSString *)pin {
+    __weak FHAutoPair *weakSelf = self;
+    [[FHClient shared] playPc:self.pcId
+                       gameId:self.gameId
+                       resume:useResume
+                          pin:pin
+                     useBonus:self.useBonus
+                     insecure:self.insecure
+                   completion:^(FHPlaySuccess *ps, NSInteger httpStatus, NSError *err) {
         FHAutoPair *s = weakSelf; if (!s) return;
-        if (r.outcome == FHBookingOutcomeBooked) {
-            [s step:[NSString stringWithFormat:@"• Бронь принята (%@), сессия началась", r.location ?: r.pageTitle ?: @"успех"]];
-            [s finishWithBooked:YES];
-            [s perform:[s.flow bookingFinished:YES error:nil]];
+        if (ps) {
+            // Запрашиваем GET /gamer/pc/play-success?id= для актуального объекта Session.
+            [[FHClient shared] fetchPlaySuccessForPc:s.pcId withResume:useResume completion:^(FHPlaySuccess *confirmed, NSInteger st, NSError *e2) {
+                FHAutoPair *s2 = weakSelf; if (!s2) return;
+                FHPlaySuccess *finalPs = confirmed ?: ps;
+                FHSession *ses = finalPs.session;
+                NSMutableArray *details = [NSMutableArray array];
+                if (ses.sessionId > 0) [details addObject:[NSString stringWithFormat:@"сессия #%ld", (long)ses.sessionId]];
+                if (ses.statusText.length) [details addObject:ses.statusText];
+                if (ses.gameName.length) [details addObject:ses.gameName];
+                if (ses.dateStart.length) [details addObject:[NSString stringWithFormat:@"старт %@", ses.dateStart]];
+                NSString *income = [ses formattedIncomeGamer];
+                if (income.length) [details addObject:[NSString stringWithFormat:@"стоимость %@", income]];
+                if (ses.useBonus) [details addObject:@"бонус списан"];
+                if (ses.insecure) [details addObject:@"insecure"];
+                NSString *infoStr = details.count ? [details componentsJoinedByString:@", "] : @"успех";
+                [s2 step:[NSString stringWithFormat:@"• Бронь принята (%@)", infoStr]];
+                if (finalPs.message.length) {
+                    [s2 step:[NSString stringWithFormat:@"• Сервер: %@", finalPs.message]];
+                }
+                [s2 finishWithBooked:YES];
+                [s2 perform:[s2.flow bookingFinished:YES error:nil]];
+            }];
             return;
         }
-        // Если ответ POST неоднозначный, показываем сообщение сайта и перепроверяем /session/list.
-        [s step:[NSString stringWithFormat:@"• %@", [r summary]]];
-        [s step:@"• Проверяю список сессий (3 раза)…"];
+
+        if (httpStatus == 400 || httpStatus == 401 || httpStatus == 403 || httpStatus == 404 || httpStatus == 422 || httpStatus == 429) {
+            NSString *msg = err.localizedDescription ?: [NSString stringWithFormat:@"HTTP %ld", (long)httpStatus];
+            [s step:[NSString stringWithFormat:@"• Сервер отклонил запуск: %@", msg]];
+            [s perform:[s.flow bookingFinished:NO error:msg]];
+            [s finishWithBooked:NO];
+            return;
+        }
+
+        // При сетевом сбое или 5xx проверяем статус сессии через GET /gamer/pc/play-success (и /gamer/session).
+        NSString *errDesc = err.localizedDescription ?: [NSString stringWithFormat:@"HTTP %ld", (long)httpStatus];
+        [s step:[NSString stringWithFormat:@"• Ответ неясен (%@). Проверяю статус сессии…", errDesc]];
         [[FHClient shared] checkSessionForPc:s.pcId attempts:3 interval:2.5 completion:^(FHSessionCheck check, FHSession *session, NSString *note) {
             FHAutoPair *s2 = weakSelf; if (!s2) return;
-            [s2 step:[NSString stringWithFormat:@"• %@", note]];
-            NSString *why = [NSString stringWithFormat:@"%@.\n%@", [r summary], note];
+            if (note.length) [s2 step:[NSString stringWithFormat:@"• %@", note]];
+            NSString *why = [NSString stringWithFormat:@"%@\n%@", errDesc, note ?: @""];
             if (check == FHSessionCheckActive) {
                 [s2 finishWithBooked:YES];
                 [s2 perform:[s2.flow bookingFinished:YES error:nil]];
@@ -485,7 +638,7 @@ static const NSTimeInterval kResumePollInterval = 3;
                 [s2 finishWithBooked:NO];
             } else {
                 [s2 perform:[s2.flow bookingUnverified:why]];
-                [s2 finishWithBooked:NO];
+                [s2 finishWithBooked:s2.flow.booked];
             }
         }];
     }];
@@ -520,39 +673,132 @@ static const NSTimeInterval kResumePollInterval = 3;
 
 - (void)savePairedHostOnce {
     if (self.savedHost || !self.host) return;
+    if (!self.host.serverCert) {
+        [[FHDiagLog shared] add:@"pair" text:[NSString stringWithFormat:@"ПК %ld: не сохраняю PairStatePaired без serverCert", (long)self.pcId]];
+        return;
+    }
     self.savedHost = YES;
     self.host.pairState = PairStatePaired;
     if ([FHMoonlightBridge shared].hostPaired) [FHMoonlightBridge shared].hostPaired(self.host);
 }
 
 - (void)recheckSession {
+    if (self.recheckInProgress || self.endSessionInProgress || self.flow.state != FHFlowOutcomeUnknown) return;
+    self.recheckInProgress = YES;
+    self.actionNote = nil;
     __weak FHAutoPair *weakSelf = self;
-    [self step:@"• Проверяю список сессий…"];
+    [self step:@"• Проверяю статус сессии…"];
     [[FHClient shared] checkSessionForPc:self.pcId attempts:1 interval:0 completion:^(FHSessionCheck check, FHSession *session, NSString *note) {
-        [weakSelf step:[NSString stringWithFormat:@"• %@", note]];
+        FHAutoPair *s = weakSelf; if (!s) return;
+        s.recheckInProgress = NO;
+        if (note.length) [s step:[NSString stringWithFormat:@"• %@", note]];
+        if (s.flow.state != FHFlowOutcomeUnknown) {
+            [s render];
+            return;
+        }
+        if (check == FHSessionCheckActive) {
+            NSMutableArray *details = [NSMutableArray array];
+            if (session.sessionId > 0) [details addObject:[NSString stringWithFormat:@"сессия #%ld", (long)session.sessionId]];
+            if (session.statusText.length) [details addObject:session.statusText];
+            if (session.gameName.length) [details addObject:session.gameName];
+            NSString *income = [session formattedIncomeGamer];
+            if (income.length) [details addObject:[NSString stringWithFormat:@"стоимость %@", income]];
+            if (details.count) {
+                [s step:[NSString stringWithFormat:@"• Активная сессия подтверждена (%@)", [details componentsJoinedByString:@", "]]];
+            }
+            [s finishWithBooked:YES];
+            [s perform:[s.flow bookingFinished:YES error:nil]];
+        } else if (check == FHSessionCheckNone) {
+            NSString *why = note.length ? note : @"Активной сессии на этом ПК нет.";
+            [s step:@"• Активная сессия не обнаружена"];
+            [s finishWithBooked:NO];
+            [s perform:[s.flow bookingFinished:NO error:why]];
+        } else {
+            if (note.length) s.actionNote = note;
+            else s.actionNote = @"Не удалось проверить статус сессии";
+            [s render];
+        }
     }];
 }
 
 - (void)endSession {
+    if (self.endSessionInProgress || self.recheckInProgress || self.flow.sessionEnded) return;
+    self.endSessionInProgress = YES;
+    self.actionNote = nil;
     __weak FHAutoPair *weakSelf = self;
     [self step:@"• Ищу активную сессию…"];
     [[FHClient shared] activeSessionForPc:self.pcId completion:^(FHSession *session, NSError *error) {
         FHAutoPair *s = weakSelf; if (!s) return;
         if (!session) {
-            [s step:[NSString stringWithFormat:@"• Сессия не найдена (%@). Проверьте на сайте.", error.localizedDescription ?: @"нет активной"]];
+            s.endSessionInProgress = NO;
+            NSString *note = [NSString stringWithFormat:@"Сессия не найдена (%@). Проверьте в разделе «Сессии» на экране FogHub.", error.localizedDescription ?: @"нет активной"];
+            s.actionNote = note;
+            [s step:[NSString stringWithFormat:@"• %@", note]];
             return;
         }
-        [[FHClient shared] closeSession:session.sessionId completion:^(BOOL ok, NSString *message) {
+        if (!s.ui || !s.ui.view.window || s.flow.sessionEnded) {
+            s.endSessionInProgress = NO;
+            [s render];
+            return;
+        }
+        NSMutableArray *parts = [NSMutableArray array];
+        if (s.name.length) [parts addObject:s.name];
+        if (session.sessionId > 0) [parts addObject:[NSString stringWithFormat:@"сессия #%ld", (long)session.sessionId]];
+        if (session.gameName.length) [parts addObject:session.gameName];
+        NSString *income = [session formattedIncomeGamer];
+        if (income.length) [parts addObject:[NSString stringWithFormat:@"стоимость %@", income]];
+        UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Завершить сессию?"
+                                                                         message:[parts componentsJoinedByString:@" · "]
+                                                                  preferredStyle:UIAlertControllerStyleAlert];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
             FHAutoPair *s2 = weakSelf; if (!s2) return;
-            if (ok) {
-                [s2 step:[NSString stringWithFormat:@"• Сессия %ld завершена", (long)session.sessionId]];
-                [s2.ui showButtons:@[ @[@"Закрыть", @0, ^{ [weakSelf.ui dismissViewControllerAnimated:YES completion:nil]; }] ]];
-                s2.ui.messageLabel.text = @"Сессия завершена. Оценить её можно на вкладке «Сессии».";
-                s2.ui.titleLabel.text = @"Сессия завершена";
-            } else {
-                [s2 step:[NSString stringWithFormat:@"• Не удалось завершить: %@", message ?: @"ошибка"]];
+            s2.endSessionInProgress = NO;
+            [s2 render];
+        }]];
+        [confirm addAction:[UIAlertAction actionWithTitle:@"Завершить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            FHAutoPair *s2 = weakSelf; if (!s2) return;
+            [s2 performCloseSession:session];
+        }]];
+        [s.ui presentViewController:confirm animated:YES completion:nil];
+    }];
+}
+
+- (void)performCloseSession:(FHSession *)session {
+    __weak FHAutoPair *weakSelf = self;
+    [self step:[NSString stringWithFormat:@"• Завершаю сессию #%ld…", (long)session.sessionId]];
+    [[FHClient shared] closeSession:session.sessionId completion:^(BOOL ok, NSString *message) {
+        FHAutoPair *s2 = weakSelf; if (!s2) return;
+        s2.endSessionInProgress = NO;
+        if (ok) {
+            [s2.flow markSessionEnded];
+            s2.watchdogToken++;
+            [s2.opQueue cancelAllOperations];
+            [s2 resumeDiscoveryIfNeeded];
+            [s2 step:[NSString stringWithFormat:@"• Сессия %ld завершена", (long)session.sessionId]];
+            FHPairProgressViewController *ui = s2.ui;
+            if (ui) {
+                ui.spinner.hidden = YES;
+                ui.modalInPresentation = NO;
+                ui.navigationController.modalInPresentation = NO;
+                ui.titleLabel.text = @"Сессия завершена";
+                ui.messageLabel.text = @"Сессия завершена. Оценить её можно сейчас или позже в разделе «Сессии» на экране FogHub.";
+                __weak FHPairProgressViewController *weakUi = ui;
+                NSString *rateTitle = s2.name;
+                [ui showButtons:@[
+                    @[@"Оценить сессию", @1, ^{
+                        FHPairProgressViewController *u = weakUi;
+                        if (u) [FHActions askRateSession:session.sessionId title:rateTitle from:u completion:nil];
+                    }],
+                    @[@"Журнал", @0, ^{ [weakSelf showJournal]; }],
+                    @[@"Закрыть", @0, ^{ [weakUi dismissViewControllerAnimated:YES completion:nil]; }],
+                ]];
+                [ui setButtonsEnabled:YES];
             }
-        }];
+        } else {
+            NSString *note = [NSString stringWithFormat:@"Не удалось завершить: %@", message ?: @"ошибка"];
+            s2.actionNote = note;
+            [s2 step:[NSString stringWithFormat:@"• %@", note]];
+        }
     }];
 }
 
@@ -573,19 +819,29 @@ static const NSTimeInterval kResumePollInterval = 3;
 
 - (void)pairRequestWillSend {
     [[FHDiagLog shared] add:@"pair" text:[NSString stringWithFormat:@"ПК %ld: Moonlight отправляет getservercert (ПК начнёт ждать PIN); бронь через %.1f с", (long)self.pcId, kPostDelayAfterPairRequest]];
+    __weak FHAutoPair *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kPostDelayAfterPairRequest * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [self step:@"• ПК ждёт PIN"];
-        [self perform:[self.flow pairRequestPending]];
+        FHAutoPair *s = weakSelf;
+        if (!s || s.flow.state != FHFlowStartingPairing) return;
+        [s step:@"• ПК ждёт PIN"];
+        [s perform:[s.flow pairRequestPending]];
     });
 }
 
 - (void)alreadyPaired {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.flow.state != FHFlowStartingPairing) return;
+        if (!self.host.serverCert) {
+            [self step:@"• В Moonlight отсутствует сертификат этого ПК: требуется пересопряжение"];
+            [self resumeDiscoveryIfNeeded];
+            [self perform:[self.flow pairingFailed:@"У сохранённого ПК в Moonlight отсутствует сертификат. Удалите ПК из списка Moonlight и повторите бронь."]];
+            return;
+        }
         [self step:@"• Moonlight: ПК уже сопряжён с этим устройством"];
         [self resumeDiscoveryIfNeeded];
-        if (self.resumeForm) {   // Если сайт ранее показал «Продолжить», используем эту форму вместо фиктивного PIN
-            [self step:@"• Использую «Продолжить» (без PIN)"];
-            self.form = self.resumeForm;
+        FHPlayInfo *info = self.currentPlayInfo ?: self.initialPlayInfo;
+        if (info.resume && !info.requiresPin) {
+            [self step:@"• Использую «Продолжить» (resume=true, без PIN)"];
             [self perform:[self.flow hostAlreadyPairedUseResume]];
             return;
         }
@@ -605,6 +861,10 @@ static const NSTimeInterval kResumePollInterval = 3;
 - (void)pairFailed:(NSString *)message {
     dispatch_async(dispatch_get_main_queue(), ^{
         [self resumeDiscoveryIfNeeded];
+        FHFlowState st = self.flow.state;
+        if (self.flow.sessionEnded || st == FHFlowDone || st == FHFlowFailedNotBooked || st == FHFlowFailedBooked) {
+            return;
+        }
         [self step:[NSString stringWithFormat:@"• Сопряжение: %@", message ?: @"ошибка"]];
         [self perform:[self.flow pairingFailed:message ?: @"Сопряжение не удалось"]];
     });

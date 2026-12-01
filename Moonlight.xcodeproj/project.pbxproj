@@ -138,6 +138,8 @@
 		FBDE86E619F82297001C18A8 /* UIAppView.m in Sources */ = {isa = PBXBuildFile; fileRef = FBDE86E519F82297001C18A8 /* UIAppView.m */; };
 		F0C0677348C662E1A10A7A19 /* FHActions.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C030C2087B5099A34CD521 /* FHActions.m */; };
 		F0C044FD23C8F8F4D84B8D5A /* FHClient.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C01ABAF1803D296793636B /* FHClient.m */; };
+		F0C2B001A001000100010003 /* FHRequestPolicy.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C2B001A001000100010002 /* FHRequestPolicy.m */; };
+		F0C2B001A001000100010006 /* FHSchema.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C2B001A001000100010005 /* FHSchema.m */; };
 		F0C0AE7FA62F3CF7241CCA33 /* FHKeychain.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C0E7DE561CAA47DD007F9F /* FHKeychain.m */; };
 		F0C07F5715EE9FE5AE41D97D /* FHModels.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C028B6888F10508EA9FC98 /* FHModels.m */; };
 		F0C08CDC38BDF6DE67AC760C /* FHParser.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C0B2999E0754967DE87EC0 /* FHParser.m */; };
@@ -151,6 +153,13 @@
 		F0C07FB706D4D4681854BF7F /* FHImageCache.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C0787635ACAF96C4AE3139 /* FHImageCache.m */; };
 		F0C0A5444C7DE2A8F1CBAC13 /* FHGamesViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C0FA554592EDB1F3AB08B4 /* FHGamesViewController.m */; };
 		F0C0075885B3E44278F34485 /* FHViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C0C3EB401577954BB456EC /* FHViewController.m */; };
+		F0C100020001000100010002 /* FH2FAViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010002 /* FH2FAViewController.m */; };
+		F0C100020001000100010004 /* FHProfileViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010004 /* FHProfileViewController.m */; };
+		F0C100020001000100010006 /* FHRegisterViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010006 /* FHRegisterViewController.m */; };
+		F0C100020001000100010008 /* FHBookingConfirmViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010008 /* FHBookingConfirmViewController.m */; };
+		F0C10002000100010001000A /* FHSessionsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C10001000100010001000A /* FHSessionsViewController.m */; };
+		F0C10002000100010001000C /* FHLowBalanceWarningView.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C10001000100010001000C /* FHLowBalanceWarningView.m */; };
+		F0C10002000100010001000E /* FHStreamBalanceMonitor.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C10001000100010001000E /* FHStreamBalanceMonitor.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -208,6 +217,7 @@
 		986CCE6C2133E45300168291 /* Moonlight v1.2.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.2.xcdatamodel"; sourceTree = "<group>"; };
 		986E28A528EA989100758361 /* Moonlight v1.9.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.9.xcdatamodel"; sourceTree = "<group>"; };
 		9874E8962AE95E1D00130A3C /* Moonlight v1.10.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.10.xcdatamodel"; sourceTree = "<group>"; };
+		9874E8972AE95E1D00130A3C /* Moonlight v1.11.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.11.xcdatamodel"; sourceTree = "<group>"; };
 		98783FEA242EAC5D00F00EF4 /* Moonlight v1.5.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = "Moonlight v1.5.xcdatamodel"; sourceTree = "<group>"; };
 		98882A032AF60F5300C5A11C /* libavcodec.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libavcodec.a; path = libs/FFmpeg/lib/iOS/libavcodec.a; sourceTree = "<group>"; };
 		98882A042AF60F5300C5A11C /* libavutil.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; name = libavutil.a; path = libs/FFmpeg/lib/iOS/libavutil.a; sourceTree = "<group>"; };
@@ -339,6 +349,10 @@
 		F0C030C2087B5099A34CD521 /* FHActions.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHActions.m; sourceTree = "<group>"; };
 		F0C090B64502DBECEEE87780 /* FHClient.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHClient.h; sourceTree = "<group>"; };
 		F0C01ABAF1803D296793636B /* FHClient.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHClient.m; sourceTree = "<group>"; };
+		F0C2B001A001000100010001 /* FHRequestPolicy.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHRequestPolicy.h; sourceTree = "<group>"; };
+		F0C2B001A001000100010002 /* FHRequestPolicy.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHRequestPolicy.m; sourceTree = "<group>"; };
+		F0C2B001A001000100010004 /* FHSchema.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHSchema.h; sourceTree = "<group>"; };
+		F0C2B001A001000100010005 /* FHSchema.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHSchema.m; sourceTree = "<group>"; };
 		F0C051E328F41318D6A0A16F /* FHKeychain.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHKeychain.h; sourceTree = "<group>"; };
 		F0C0E7DE561CAA47DD007F9F /* FHKeychain.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHKeychain.m; sourceTree = "<group>"; };
 		F0C04D1E40C5A0C62C0B1004 /* FHModels.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHModels.h; sourceTree = "<group>"; };
@@ -365,6 +379,20 @@
 		F0C0FA554592EDB1F3AB08B4 /* FHGamesViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHGamesViewController.m; sourceTree = "<group>"; };
 		F0C0B65CC1C56244BEDD22C5 /* FHViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHViewController.h; sourceTree = "<group>"; };
 		F0C0C3EB401577954BB456EC /* FHViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010001 /* FH2FAViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FH2FAViewController.h; sourceTree = "<group>"; };
+		F0C100010001000100010002 /* FH2FAViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FH2FAViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010003 /* FHProfileViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHProfileViewController.h; sourceTree = "<group>"; };
+		F0C100010001000100010004 /* FHProfileViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHProfileViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010005 /* FHRegisterViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHRegisterViewController.h; sourceTree = "<group>"; };
+		F0C100010001000100010006 /* FHRegisterViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHRegisterViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010007 /* FHBookingConfirmViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHBookingConfirmViewController.h; sourceTree = "<group>"; };
+		F0C100010001000100010008 /* FHBookingConfirmViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHBookingConfirmViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010009 /* FHSessionsViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHSessionsViewController.h; sourceTree = "<group>"; };
+		F0C10001000100010001000A /* FHSessionsViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHSessionsViewController.m; sourceTree = "<group>"; };
+		F0C10001000100010001000B /* FHLowBalanceWarningView.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHLowBalanceWarningView.h; sourceTree = "<group>"; };
+		F0C10001000100010001000C /* FHLowBalanceWarningView.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHLowBalanceWarningView.m; sourceTree = "<group>"; };
+		F0C10001000100010001000D /* FHStreamBalanceMonitor.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHStreamBalanceMonitor.h; sourceTree = "<group>"; };
+		F0C10001000100010001000E /* FHStreamBalanceMonitor.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHStreamBalanceMonitor.m; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -738,6 +766,10 @@
 				F0C030C2087B5099A34CD521 /* FHActions.m */,
 				F0C090B64502DBECEEE87780 /* FHClient.h */,
 				F0C01ABAF1803D296793636B /* FHClient.m */,
+				F0C2B001A001000100010001 /* FHRequestPolicy.h */,
+				F0C2B001A001000100010002 /* FHRequestPolicy.m */,
+				F0C2B001A001000100010004 /* FHSchema.h */,
+				F0C2B001A001000100010005 /* FHSchema.m */,
 				F0C051E328F41318D6A0A16F /* FHKeychain.h */,
 				F0C0E7DE561CAA47DD007F9F /* FHKeychain.m */,
 				F0C04D1E40C5A0C62C0B1004 /* FHModels.h */,
@@ -764,6 +796,20 @@
 				F0C0FA554592EDB1F3AB08B4 /* FHGamesViewController.m */,
 				F0C0B65CC1C56244BEDD22C5 /* FHViewController.h */,
 				F0C0C3EB401577954BB456EC /* FHViewController.m */,
+				F0C100010001000100010001 /* FH2FAViewController.h */,
+				F0C100010001000100010002 /* FH2FAViewController.m */,
+				F0C100010001000100010003 /* FHProfileViewController.h */,
+				F0C100010001000100010004 /* FHProfileViewController.m */,
+				F0C100010001000100010005 /* FHRegisterViewController.h */,
+				F0C100010001000100010006 /* FHRegisterViewController.m */,
+				F0C100010001000100010007 /* FHBookingConfirmViewController.h */,
+				F0C100010001000100010008 /* FHBookingConfirmViewController.m */,
+				F0C100010001000100010009 /* FHSessionsViewController.h */,
+				F0C10001000100010001000A /* FHSessionsViewController.m */,
+				F0C10001000100010001000B /* FHLowBalanceWarningView.h */,
+				F0C10001000100010001000C /* FHLowBalanceWarningView.m */,
+				F0C10001000100010001000D /* FHStreamBalanceMonitor.h */,
+				F0C10001000100010001000E /* FHStreamBalanceMonitor.m */,
 			);
 			path = FogHub;
 			sourceTree = "<group>";
@@ -970,6 +1016,8 @@
 			files = (
 				F0C0677348C662E1A10A7A19 /* FHActions.m in Sources */,
 				F0C044FD23C8F8F4D84B8D5A /* FHClient.m in Sources */,
+				F0C2B001A001000100010003 /* FHRequestPolicy.m in Sources */,
+				F0C2B001A001000100010006 /* FHSchema.m in Sources */,
 				F0C0AE7FA62F3CF7241CCA33 /* FHKeychain.m in Sources */,
 				F0C07F5715EE9FE5AE41D97D /* FHModels.m in Sources */,
 				F0C08CDC38BDF6DE67AC760C /* FHParser.m in Sources */,
@@ -983,6 +1031,13 @@
 				F0C07FB706D4D4681854BF7F /* FHImageCache.m in Sources */,
 				F0C0A5444C7DE2A8F1CBAC13 /* FHGamesViewController.m in Sources */,
 				F0C0075885B3E44278F34485 /* FHViewController.m in Sources */,
+				F0C100020001000100010002 /* FH2FAViewController.m in Sources */,
+				F0C100020001000100010004 /* FHProfileViewController.m in Sources */,
+				F0C100020001000100010006 /* FHRegisterViewController.m in Sources */,
+				F0C100020001000100010008 /* FHBookingConfirmViewController.m in Sources */,
+				F0C10002000100010001000A /* FHSessionsViewController.m in Sources */,
+				F0C10002000100010001000C /* FHLowBalanceWarningView.m in Sources */,
+				F0C10002000100010001000E /* FHStreamBalanceMonitor.m in Sources */,
 				FB290D0719B2C406004C83CF /* Limelight.xcdatamodeld in Sources */,
 				9819CC22254F180F008A7C8E /* AbsoluteTouchHandler.m in Sources */,
 				9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */,
@@ -1315,7 +1370,7 @@
 				);
 				INFOPLIST_FILE = "Limelight/Limelight-Info.plist";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.games";
-				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1332,8 +1387,8 @@
 					"$(PROJECT_DIR)/libs/SDL2/lib/iOS-Sim",
 					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
 				);
-				MARKETING_VERSION = 9.0.2;
-				PRODUCT_BUNDLE_IDENTIFIER = "io.github.simulaxx.moonlight-foghub";
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = foghub.moonlight;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE = "";
 				SKIP_INSTALL = NO;
@@ -1365,7 +1420,7 @@
 				);
 				INFOPLIST_FILE = "Limelight/Limelight-Info.plist";
 				INFOPLIST_KEY_LSApplicationCategoryType = "public.app-category.games";
-				IPHONEOS_DEPLOYMENT_TARGET = "$(RECOMMENDED_IPHONEOS_DEPLOYMENT_TARGET)";
+				IPHONEOS_DEPLOYMENT_TARGET = 15.0;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -1382,8 +1437,8 @@
 					"$(PROJECT_DIR)/libs/SDL2/lib/iOS-Sim",
 					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
 				);
-				MARKETING_VERSION = 9.0.2;
-				PRODUCT_BUNDLE_IDENTIFIER = "io.github.simulaxx.moonlight-foghub";
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = foghub.moonlight;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE = "";
 				SKIP_INSTALL = NO;
@@ -1457,6 +1512,7 @@
 		FB290D0519B2C406004C83CF /* Limelight.xcdatamodeld */ = {
 			isa = XCVersionGroup;
 			children = (
+				9874E8972AE95E1D00130A3C /* Moonlight v1.11.xcdatamodel */,
 				9874E8962AE95E1D00130A3C /* Moonlight v1.10.xcdatamodel */,
 				986E28A528EA989100758361 /* Moonlight v1.9.xcdatamodel */,
 				984CD023288A310D0097D2D4 /* Moonlight v1.8.xcdatamodel */,
@@ -1473,7 +1529,7 @@
 				FB4678F21A51BDCB00377732 /* Limelight 0.3.0.xcdatamodel */,
 				FB290D0619B2C406004C83CF /* Limelight.xcdatamodel */,
 			);
-			currentVersion = 9874E8962AE95E1D00130A3C /* Moonlight v1.10.xcdatamodel */;
+			currentVersion = 9874E8972AE95E1D00130A3C /* Moonlight v1.11.xcdatamodel */;
 			path = Limelight.xcdatamodeld;
 			sourceTree = "<group>";
 			versionGroupType = wrapper.xcdatamodel;

@@ -355,7 +355,8 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
             }
             
             // Player 1 is always present for OSC
-            LiSendMultiControllerEvent(_multiController ? controller.playerIndex : 0, [self getActiveGamepadMask],
+            LiSendMultiControllerEvent((uint8_t)(_multiController ? controller.playerIndex : 0),
+                                       [self getActiveGamepadMask],
                                        buttonFlags, leftTrigger, rightTrigger,
                                        leftStickX, leftStickY, rightStickX, rightStickY);
         }
@@ -621,7 +622,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
     // Report the new controller to the host
     // NB: This will fail if the connection hasn't been fully established yet
     // and we will try again later.
-    if (LiSendControllerArrivalEvent(controller.playerIndex,
+    if (LiSendControllerArrivalEvent((uint8_t)controller.playerIndex,
                                      [self getActiveGamepadMask],
                                      type,
                                      supportedButtonFlags,
@@ -958,7 +959,7 @@ static const double MOUSE_SPEED_DIVISOR = 1.25;
         // Ensure the virtual gamepad disappears to avoid confusing some games.
         // If the mouse and keyboard disconnect later, it will reappear when the
         // first OSC input is received.
-        LiSendMultiControllerEvent(0, 0, 0, 0, 0, 0, 0, 0, 0);
+        LiSendMultiControllerEvent((uint8_t)0, (uint16_t)0, 0, 0, 0, 0, 0, 0, 0);
     }
     
     [_osc setLevel:level];

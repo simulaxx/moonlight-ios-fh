@@ -3,8 +3,9 @@
 //  Moonlight (форк FogHub)
 //
 //  Журнал диагностики: кольцевой буфер с HTTP-запросами, шагами брони и сопряжения.
-//  Перед записью скрываются пароли, логин, значения cookie, _csrf / csrf-token / X-CSRF-Token,
-//  _identity, почта, имя в шапке сайта и зарегистрированные секреты (от PIN остаётся только длина).
+//  Перед записью скрываются пароли, логин, API-токен (Authorization, token, two_factor_token, code),
+//  значения cookie, _csrf / csrf-token / X-CSRF-Token, _identity, почта, имя в шапке сайта
+//  и зарегистрированные секреты (от PIN остаётся только длина).
 //  Зависит только от Foundation.
 //
 
@@ -29,13 +30,15 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSString *)mask:(NSString *)text;
 /// Переводит тело application/x-www-form-urlencoded в "k=v&k=v", скрывая секреты (PIN -> "<4 симв.>").
 + (NSString *)maskFormBody:(NSString *)body;
+/// Маскирует поля JSON-запроса/ответа (token, two_factor_token, password, code, pin, login, username, email, Authorization).
++ (NSString *)maskJSONBody:(NSString *)body;
 /// Из заголовка Set-Cookie оставляет только имена cookie, например "PHPSESSID, _csrf".
 + (NSString *)maskCookieHeader:(NSString *)setCookie;
 /// Краткая выжимка HTML: title, h1, сообщения сайта и action форм.
 + (NSString *)htmlExtract:(NSString *)html;
 /// Маскированный фрагмент тела ответа (из <main>, если есть) без тегов, не длиннее limit символов.
 + (NSString *)bodyExcerpt:(NSString *)body limit:(NSUInteger)limit;
-/// Добавляет строку в список секретов (например, PIN); в журнале она заменяется на "<N симв.>".
+/// Добавляет строку в список секретов (например, PIN или токен); в журнале она заменяется на "<N симв.>".
 + (void)addSecret:(NSString *)secret;
 @end
 

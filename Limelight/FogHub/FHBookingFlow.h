@@ -4,13 +4,18 @@
 //
 //  Автомат состояний для сценария «забронировать и подключить» (зависит только от Foundation).
 //
-//  Порядок работы FogHub и Sunshine:
-//    1. GET /pc/play?id=N (без брони) даёт адрес Moonlight. Sunshine на ПК отвечает на /serverinfo ещё до брони
-//       (SUNSHINE_SERVER_FREE, PairStatus 0), поэтому хост можно добавить заранее.
-//    2. Moonlight запускает сопряжение, генерирует PIN и отправляет getservercert, который ждёт ввода PIN на хосте.
-//    3. POST /pc/play?id=N с Pc[pin]=PIN запускает платную сессию и передаёт PIN в Sunshine.
-//       Sunshine принимает PIN только при активном getservercert, поэтому POST должен уходить после шага 2.
-//    4. Сопряжение завершается, хост сохраняется в Moonlight.
+//  Порядок работы FogHub (официальный API) и Sunshine:
+//    1. GET /gamer/pc/play?id=N (без брони) возвращает параметры запуска (resume, requires_pin,
+//       price, balance, bonus_minutes, allow_insecure, insecure, url_moonlight). Адрес Moonlight
+//       берётся из url_moonlight, а HTML-парсер (/pc/preview или /pc/play) используется только
+//       как резервный вариант при пустом url_moonlight.
+//    2. Если resume=true и ПК уже сопряжён на этом устройстве, POST /gamer/pc/play уходит с resume=true (без PIN),
+//       затем GET /gamer/pc/play-success?id=N (и при сбое GET /gamer/session?status=1&pc_id=N) подтверждает Session
+//       и клиент ждёт доступности хоста.
+//    3. Иначе Moonlight добавляет хост, запускает PairManager (getservercert ждёт PIN),
+//       затем POST /gamer/pc/play с resume=false и PIN запускает платную сессию и передаёт PIN в Sunshine,
+//       а GET /gamer/pc/play-success?id=N читает объект Session.
+//    4. Сопряжение завершается, хост сохраняется в Moonlight. Закрытие сессии на сбое идёт через POST /gamer/session/close.
 //
 
 #import <Foundation/Foundation.h>
@@ -19,27 +24,27 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, FHFlowState) {
     FHFlowIdle = 0,
-    FHFlowResolvingAddress,   // GET /pc/play
+    FHFlowResolvingAddress,   // Получение адреса Moonlight и проверка resume
     FHFlowAddingHost,         // Проверка serverinfo и добавление хоста
     FHFlowStartingPairing,    // PairManager запущен, PIN готов, но getservercert ещё не отправлен
-    FHFlowBooking,            // POST /pc/play с PIN (при успехе начинается платная сессия)
-    FHFlowWaitingForPair,     // Бронь прошла, ждём завершения сопряжения
+    FHFlowBooking,            // POST /gamer/pc/play (при успехе начинается платная сессия)
+    FHFlowWaitingForPair,     // Бронь прошла, ждём завершения сопряжения / готовности хоста
     FHFlowDone,               // Забронировано и сопряжено
     FHFlowFailedNotBooked,    // Ошибка до списания средств
     FHFlowFailedBooked,       // Платная сессия уже идёт, но сопряжение не удалось или вышло время
-    FHFlowOutcomeUnknown,     // POST ушёл, но ни его ответ, ни /session/list не подтвердили итог
+    FHFlowOutcomeUnknown,     // POST ушёл, но проверка через play-success и /gamer/session не подтвердила итог
 };
 
 typedef NS_ENUM(NSInteger, FHFlowAction) {
     FHFlowActionNone = 0,
-    FHFlowActionFetchPlayForm,
+    FHFlowActionPrepare,             // Проверить resume / получить адрес Moonlight
     FHFlowActionAddHost,
     FHFlowActionStartPairing,
     FHFlowActionPostBooking,         // Строго не больше одного раза за сценарий
     FHFlowActionStartWatchdog,
     FHFlowActionSavePairedHost,
-    FHFlowActionFetchFullPlayForm,   // GET /pc/play?id=N&resume=0 (обычная форма с PIN, без брони)
-    FHFlowActionPostResume,          // POST формы «Продолжить» (Pc[resume]=1, без PIN); считается единственным POST брони
+    FHFlowActionFetchFullPlayInfo,   // GET /gamer/pc/play?id=N&resume=0 (параметры для входа с PIN, без брони)
+    FHFlowActionPostResume,          // POST /gamer/pc/play с resume=true (без PIN); считается единственным POST брони
 };
 
 @interface FHBookingFlow : NSObject
@@ -50,23 +55,27 @@ typedef NS_ENUM(NSInteger, FHFlowAction) {
 @property (nonatomic, readonly) BOOL booked;                          // Бронь подтверждена
 @property (nonatomic, readonly) NSUInteger bookingPosts;              // Счётчик запросов брони (<= 1)
 @property (nonatomic, readonly) BOOL hostWasAlreadyPaired;
-/// Бронь через форму «Продолжить»: сопряжение не нужно, ждём ответа уже сопряжённого хоста.
+/// Бронь с resume=true: сопряжение не нужно, ждём ответа уже сопряжённого хоста.
 @property (nonatomic, readonly) BOOL resumeMode;
 /// Нужно ли предлагать завершить сессию (деньги тратятся или статус неизвестен).
 @property (nonatomic, readonly) BOOL shouldOfferEndSession;
+@property (nonatomic, readonly) BOOL sessionEnded;
 
 - (FHFlowAction)start;
-- (FHFlowAction)playFormLoaded:(nullable NSString *)address error:(nullable NSString *)error;
-/// GET /pc/play вернул форму «Продолжить» (без moonlight_url и PIN).
-/// При pairedHere=YES отправляем форму «Продолжить»; при NO один раз запрашиваем обычную форму с &resume=0.
+- (FHFlowAction)cancelBeforeBooking;
+- (void)markSessionEnded;
+- (FHFlowAction)playInfoReadyWithAddress:(nullable NSString *)address error:(nullable NSString *)error;
+/// GET /gamer/pc/play вернул resume=true (без PIN).
+/// При pairedHere=YES отправляем POST с resume=true; при NO один раз запрашиваем GET /gamer/pc/play?resume=0.
 - (FHFlowAction)resumeOffered:(nullable NSString *)address pairedHere:(BOOL)pairedHere;
 - (FHFlowAction)hostAdded:(BOOL)ok error:(nullable NSString *)error;
 - (FHFlowAction)pinGenerated:(NSString *)pin;
 - (FHFlowAction)pairRequestPending;            // Хост уже ждёт PIN
 - (FHFlowAction)hostAlreadyPaired;             // Сопряжение не требуется, но бронь нужна
-/// Хост уже сопряжён в Moonlight, и сайт ранее показал «Продолжить»: бронируем без фиктивного PIN и ждём ответа ПК.
+/// Хост уже сопряжён в Moonlight, и API разрешил resume=true: бронируем без PIN и ждём ответа ПК.
 - (FHFlowAction)hostAlreadyPairedUseResume;
-/// ok=YES означает подтверждённую бронь (редирект 302 или запись в /session/list), ok=NO означает, что активной сессии точно нет.
+/// ok=YES: бронь подтверждена (200 POST/play-success или активная сессия из /gamer/session), ok=NO: активной сессии точно нет.
+/// Допустимо вызывать и при повторной проверке из FHFlowOutcomeUnknown.
 - (FHFlowAction)bookingFinished:(BOOL)ok error:(nullable NSString *)error;
 /// POST отправлен, но проверить итог не удалось. В этом состоянии нельзя сообщать, что деньги не списались.
 - (FHFlowAction)bookingUnverified:(NSString *)message;

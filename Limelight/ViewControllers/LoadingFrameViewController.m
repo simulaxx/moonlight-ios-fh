@@ -47,8 +47,19 @@
 
 - (void)dismissLoadingFrame:(void (^)(void))completion {
     if (presented) {
+        if (self.presentingViewController == nil && !self.isBeingPresented) {
+            Log(LOG_W, @"Loading frame marked presented without presentingViewController; resetting flag");
+            self->presented = NO;
+            if (completion) {
+                completion();
+            }
+            return;
+        }
         Log(LOG_I, @"Loading frame hiding start");
-        [self dismissViewControllerAnimated:NO completion:^{
+        UIViewController *dismissTarget = (self.presentedViewController != nil && self.presentingViewController != nil)
+            ? self.presentingViewController
+            : self;
+        [dismissTarget dismissViewControllerAnimated:NO completion:^{
             Log(LOG_I, @"Loading frame hiding complete");
             
             // Since presented is set to NO here rather than

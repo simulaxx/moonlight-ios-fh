@@ -19,6 +19,10 @@
 extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
                               int write_seq_header);
 
+@interface VideoDecoderRenderer ()
+@property (atomic) BOOL stopped;
+@end
+
 @implementation VideoDecoderRenderer {
     StreamView* _view;
     id<ConnectionCallbacks> _callbacks;
@@ -34,7 +38,32 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     CMVideoFormatDescriptionRef formatDesc;
     
     CADisplayLink* _displayLink;
-    BOOL framePacing;
+    int frameBufferDepth;
+}
+
+- (void)dealloc
+{
+    [_displayLink invalidate];
+    _displayLink = nil;
+
+    if (formatDesc != NULL) {
+        CFRelease(formatDesc);
+        formatDesc = NULL;
+    }
+
+    AVSampleBufferDisplayLayer *layer = displayLayer;
+    displayLayer = nil;
+    if (layer != nil) {
+        if ([NSThread isMainThread]) {
+            [layer flush];
+            [layer removeFromSuperlayer];
+        } else {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [layer flush];
+                [layer removeFromSuperlayer];
+            });
+        }
+    }
 }
 
 - (void)reinitializeDisplayLayer
@@ -68,7 +97,7 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
         [_view.layer replaceSublayer:oldLayer with:displayLayer];
     }
     else {
-        [_view.layer addSublayer:displayLayer];
+        [_view.layer insertSublayer:displayLayer atIndex:0];
     }
     
     if (formatDesc != nil) {
@@ -77,14 +106,14 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
     }
 }
 
-- (id)initWithView:(StreamView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio useFramePacing:(BOOL)useFramePacing
+- (id)initWithView:(StreamView*)view callbacks:(id<ConnectionCallbacks>)callbacks streamAspectRatio:(float)aspectRatio useFramePacing:(BOOL)useFramePacing frameBufferDepth:(int)frameBufferDepth
 {
     self = [super init];
     
     _view = view;
     _callbacks = callbacks;
     _streamAspectRatio = aspectRatio;
-    framePacing = useFramePacing;
+    self->frameBufferDepth = MAX(0, MIN(3, frameBufferDepth));
     
     parameterSetBuffers = [[NSMutableArray alloc] init];
     
@@ -101,14 +130,19 @@ extern int ff_isom_write_av1c(AVIOContext *pb, const uint8_t *buf, int size,
 
 - (void)start
 {
-    _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
-    if (@available(iOS 15.0, tvOS 15.0, *)) {
-        _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(self->frameRate, self->frameRate, self->frameRate);
+    @synchronized (self) {
+        if (self.stopped) {
+            return;
+        }
+        _displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(displayLinkCallback:)];
+        if (@available(iOS 15.0, tvOS 15.0, *)) {
+            _displayLink.preferredFrameRateRange = CAFrameRateRangeMake(self->frameRate, self->frameRate, self->frameRate);
+        }
+        else {
+            _displayLink.preferredFramesPerSecond = self->frameRate;
+        }
+        [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
     }
-    else {
-        _displayLink.preferredFramesPerSecond = self->frameRate;
-    }
-    [_displayLink addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSDefaultRunLoopMode];
 }
 
 // TODO: Refactor this
@@ -119,10 +153,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     VIDEO_FRAME_HANDLE handle;
     PDECODE_UNIT du;
     
-    while (LiPollNextVideoFrame(&handle, &du)) {
+    while (!self.stopped && LiPollNextVideoFrame(&handle, &du)) {
         LiCompleteVideoFrame(handle, DrSubmitDecodeUnit(du));
         
-        if (framePacing) {
+        if (frameBufferDepth > 0) {
             // Calculate the actual display refresh rate
             double displayRefreshRate = 1 / (_displayLink.targetTimestamp - _displayLink.timestamp);
             
@@ -130,9 +164,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
             // Battery saver, accessibility settings, or device thermals can cause the actual
             // refresh rate of the display to drop below the physical maximum.
             if (displayRefreshRate >= frameRate * 0.9f) {
-                // Keep one pending frame to smooth out gaps due to
-                // network jitter at the cost of 1 frame of latency
-                if (LiGetPendingVideoFrames() == 1) {
+                // Keep the configured number of pending frames to smooth out gaps
+                // due to network jitter at the cost of additional latency
+                if (LiGetPendingVideoFrames() <= frameBufferDepth) {
                     break;
                 }
             }
@@ -142,7 +176,34 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 
 - (void)stop
 {
-    [_displayLink invalidate];
+    @synchronized (self) {
+        if (self.stopped) {
+            return;
+        }
+        self.stopped = YES;
+        [_displayLink invalidate];
+        _displayLink = nil;
+    }
+
+    void (^cleanupDisplay)(void) = ^{
+        AVSampleBufferDisplayLayer *layer = self->displayLayer;
+        self->displayLayer = nil;
+        if (layer != nil) {
+            [layer flush];
+            [layer removeFromSuperlayer];
+        }
+        if (self->formatDesc != NULL) {
+            CFRelease(self->formatDesc);
+            self->formatDesc = NULL;
+        }
+        [self->parameterSetBuffers removeAllObjects];
+    };
+
+    if ([NSThread isMainThread]) {
+        cleanupDisplay();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), cleanupDisplay);
+    }
 }
 
 #define NALU_START_PREFIX_SIZE 3
@@ -376,9 +437,18 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     
     // Referenced the VP9 code in Chrome that performs a similar function
     // https://source.chromium.org/chromium/chromium/src/+/main:media/gpu/mac/vt_config_util.mm;drc=977dc02c431b4979e34c7792bc3d646f649dacb4;l=155
+    NSData* av1cBox = [self getAv1CodecConfigurationBox:frameData];
+    if (av1cBox == nil) {
+        // Не вставляем nil в словарный литерал (иначе NSInvalidArgumentException).
+        // Вызывающий получит NULL-формат и вернёт DR_NEED_IDR.
+        Log(LOG_E, @"Failed to build AV1 codec configuration box");
+        ff_cbs_fragment_free(&cbsFrag);
+        ff_cbs_close(&cbsCtx);
+        return NULL;
+    }
     extensions[(__bridge NSString*)kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms] =
     @{
-        @"av1C" : [self getAv1CodecConfigurationBox:frameData],
+        @"av1C" : av1cBox,
     };
     extensions[@"BitsPerComponent"] = @(bitstreamCtx->bit_depth);
     
@@ -404,6 +474,13 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 // This function must free data for bufferType == BUFFER_TYPE_PICDATA
 - (int)submitDecodeBuffer:(unsigned char *)data length:(int)length bufferType:(int)bufferType decodeUnit:(PDECODE_UNIT)du
 {
+    if (self.stopped || displayLayer == nil) {
+        if (bufferType == BUFFER_TYPE_PICDATA) {
+            free(data);
+        }
+        return DR_OK;
+    }
+
     OSStatus status;
     
     // Construct a new format description object each time we receive an IDR frame
@@ -574,6 +651,8 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
         status = CMBlockBufferAppendBufferReference(frameBlockBuffer, dataBlockBuffer, 0, length, 0);
         if (status != noErr) {
             Log(LOG_E, @"CMBlockBufferAppendBufferReference failed: %d", (int)status);
+            CFRelease(dataBlockBuffer);
+            CFRelease(frameBlockBuffer);
             return DR_NEED_IDR;
         }
     }
@@ -597,7 +676,7 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
     // Enqueue the next frame
     [self->displayLayer enqueueSampleBuffer:sampleBuffer];
     
-    if (du->frameType == FRAME_TYPE_IDR) {
+    if (du->frameType == FRAME_TYPE_IDR && !self.stopped) {
         // Ensure the layer is visible now
         self->displayLayer.hidden = NO;
         
@@ -614,6 +693,9 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit);
 }
 
 - (void)setHdrMode:(BOOL)enabled {
+    if (self.stopped) {
+        return;
+    }
     SS_HDR_METADATA hdrMetadata;
     
     BOOL hasMetadata = enabled && LiGetHdrMetadata(&hdrMetadata);

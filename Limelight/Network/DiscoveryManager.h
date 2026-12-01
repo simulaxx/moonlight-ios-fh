@@ -27,5 +27,6 @@
 - (void) pauseDiscoveryForHost:(TemporaryHost *)host;
 - (void) resumeDiscoveryForHost:(TemporaryHost *)host;
 - (void) discoverHost:(NSString*)hostAddress withCallback:(void (^)(TemporaryHost*, NSString*))callback;
++ (BOOL) isLANAddressString:(NSString*)addressPortString;
 
 @end

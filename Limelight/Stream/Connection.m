@@ -17,6 +17,10 @@
 #include "Limelight.h"
 #include "opus_multistream.h"
 
+@interface Connection ()
+@property (atomic) BOOL terminated;
+@end
+
 @implementation Connection {
     SERVER_INFORMATION _serverInfo;
     STREAM_CONFIGURATION _streamConfig;
@@ -27,9 +31,15 @@
     char _appVersionString[32];
     char _gfeVersionString[32];
     char _rtspSessionUrl[128];
+    VideoDecoderRenderer* _renderer;
+    id<ConnectionCallbacks> _instanceCallbacks;
+    NSMutableArray<void (^)(void)>* _terminationCompletions;
+    BOOL _terminationFinished;
 }
 
 static NSLock* initLock;
+static NSLock* activeConnectionLock;
+static __weak Connection* activeConnection;
 static OpusMSDecoder* opusDecoder;
 static id<ConnectionCallbacks> _callbacks;
 static int lastFrameNumber;
@@ -45,13 +55,33 @@ static int audioFrameSize;
 
 static VideoDecoderRenderer* renderer;
 
++ (void)initialize
+{
+    if (self == [Connection class]) {
+        initLock = [[NSLock alloc] init];
+        videoStatsLock = [[NSLock alloc] init];
+        activeConnectionLock = [[NSLock alloc] init];
+    }
+}
+
+static BOOL IsActiveConnectionTerminated(void)
+{
+    Connection* conn = nil;
+    [activeConnectionLock lock];
+    conn = activeConnection;
+    [activeConnectionLock unlock];
+    return conn != nil && conn.terminated;
+}
+
 int DrDecoderSetup(int videoFormat, int width, int height, int redrawRate, void* context, int drFlags)
 {
     [renderer setupWithVideoFormat:videoFormat width:width height:height frameRate:redrawRate];
     lastFrameNumber = 0;
     activeVideoFormat = videoFormat;
     memset(&currentVideoStats, 0, sizeof(currentVideoStats));
+    [videoStatsLock lock];
     memset(&lastVideoStats, 0, sizeof(lastVideoStats));
+    [videoStatsLock unlock];
     return 0;
 }
 
@@ -179,14 +209,20 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     currentVideoStats.receivedFrames++;
     currentVideoStats.totalFrames++;
 
+    VideoDecoderRenderer* activeRenderer = renderer;
+    if (activeRenderer == nil) {
+        free(data);
+        return DR_OK;
+    }
+
     PLENTRY entry = decodeUnit->bufferList;
     while (entry != NULL) {
         // Submit parameter set NALUs directly since no copy is required by the decoder
         if (entry->bufferType != BUFFER_TYPE_PICDATA) {
-            ret = [renderer submitDecodeBuffer:(unsigned char*)entry->data
-                                        length:entry->length
-                                    bufferType:entry->bufferType
-                                     decodeUnit:decodeUnit];
+            ret = [activeRenderer submitDecodeBuffer:(unsigned char*)entry->data
+                                              length:entry->length
+                                          bufferType:entry->bufferType
+                                          decodeUnit:decodeUnit];
             if (ret != DR_OK) {
                 free(data);
                 return ret;
@@ -201,10 +237,10 @@ int DrSubmitDecodeUnit(PDECODE_UNIT decodeUnit)
     }
 
     // This function will take our picture data buffer
-    return [renderer submitDecodeBuffer:data
-                                 length:offset
-                             bufferType:BUFFER_TYPE_PICDATA
-                             decodeUnit:decodeUnit];
+    return [activeRenderer submitDecodeBuffer:data
+                                       length:offset
+                                   bufferType:BUFFER_TYPE_PICDATA
+                                   decodeUnit:decodeUnit];
 }
 
 int ArInit(int audioConfiguration, POPUS_MULTISTREAM_CONFIGURATION opusConfig, void* context, int flags)
@@ -309,26 +345,43 @@ void ArDecodeAndPlaySample(char* sampleData, int sampleLength)
 
 void ClStageStarting(int stage)
 {
+    if (IsActiveConnectionTerminated()) {
+        LiInterruptConnection();
+        return;
+    }
     [_callbacks stageStarting:LiGetStageName(stage)];
 }
 
 void ClStageComplete(int stage)
 {
+    if (IsActiveConnectionTerminated()) {
+        return;
+    }
     [_callbacks stageComplete:LiGetStageName(stage)];
 }
 
 void ClStageFailed(int stage, int errorCode)
 {
+    if (IsActiveConnectionTerminated()) {
+        return;
+    }
     [_callbacks stageFailed:LiGetStageName(stage) withError:errorCode portTestFlags:LiGetPortFlagsFromStage(stage)];
 }
 
 void ClConnectionStarted(void)
 {
+    if (IsActiveConnectionTerminated()) {
+        LiInterruptConnection();
+        return;
+    }
     [_callbacks connectionStarted];
 }
 
 void ClConnectionTerminated(int errorCode)
 {
+    if (IsActiveConnectionTerminated()) {
+        return;
+    }
     [_callbacks connectionTerminated: errorCode];
 }
 
@@ -342,37 +395,98 @@ void ClLogMessage(const char* format, ...)
 
 void ClRumble(unsigned short controllerNumber, unsigned short lowFreqMotor, unsigned short highFreqMotor)
 {
+    if (IsActiveConnectionTerminated()) {
+        return;
+    }
     [_callbacks rumble:controllerNumber lowFreqMotor:lowFreqMotor highFreqMotor:highFreqMotor];
 }
 
 void ClConnectionStatusUpdate(int status)
 {
+    if (IsActiveConnectionTerminated()) {
+        return;
+    }
     [_callbacks connectionStatusUpdate:status];
 }
 
 void ClSetHdrMode(bool enabled)
 {
+    if (IsActiveConnectionTerminated()) {
+        return;
+    }
     [renderer setHdrMode:enabled];
     [_callbacks setHdrMode:enabled];
 }
 
 void ClRumbleTriggers(uint16_t controllerNumber, uint16_t leftTriggerMotor, uint16_t rightTriggerMotor)
 {
+    if (IsActiveConnectionTerminated()) {
+        return;
+    }
     [_callbacks rumbleTriggers:controllerNumber leftTrigger:leftTriggerMotor rightTrigger:rightTriggerMotor];
 }
 
 void ClSetMotionEventState(uint16_t controllerNumber, uint8_t motionType, uint16_t reportRateHz)
 {
+    if (IsActiveConnectionTerminated()) {
+        return;
+    }
     [_callbacks setMotionEventState:controllerNumber motionType:motionType reportRateHz:reportRateHz];
 }
 
 void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t b)
 {
+    if (IsActiveConnectionTerminated()) {
+        return;
+    }
     [_callbacks setControllerLed:controllerNumber r:r g:g b:b];
 }
 
 -(void) terminate
 {
+    [self terminateWithCompletion:nil];
+}
+
+-(void) terminateWithCompletion:(void (^ _Nullable)(void))completion
+{
+    BOOL shouldDispatchStop = NO;
+    BOOL alreadyFinished = NO;
+
+    @synchronized(self) {
+        if (completion != nil) {
+            if (_terminationCompletions == nil) {
+                _terminationCompletions = [[NSMutableArray alloc] init];
+            }
+            if (_terminationFinished) {
+                alreadyFinished = YES;
+            } else {
+                [_terminationCompletions addObject:[completion copy]];
+            }
+        }
+
+        if (!self.terminated) {
+            self.terminated = YES;
+            shouldDispatchStop = YES;
+        }
+    }
+
+    if (alreadyFinished) {
+        if (completion != nil) {
+            if ([NSThread isMainThread]) {
+                completion();
+            } else {
+                dispatch_async(dispatch_get_main_queue(), completion);
+            }
+        }
+        return;
+    }
+
+    if (!shouldDispatchStop) {
+        return;
+    }
+
+    [self cancel];
+
     // Interrupt any action blocking LiStartConnection(). This is
     // thread-safe and done outside initLock on purpose, since we
     // won't be able to acquire it if LiStartConnection is in
@@ -385,7 +499,33 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
         [initLock lock];
         LiStopConnection();
+        [self->_renderer stop];
         [initLock unlock];
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [activeConnectionLock lock];
+            if (activeConnection == self) {
+                activeConnection = nil;
+            }
+            [activeConnectionLock unlock];
+
+            if (renderer == self->_renderer) {
+                renderer = nil;
+            }
+            if (_callbacks == self->_instanceCallbacks) {
+                _callbacks = nil;
+            }
+
+            NSArray<void (^)(void)>* completions = nil;
+            @synchronized(self) {
+                self->_terminationFinished = YES;
+                completions = [self->_terminationCompletions copy];
+                [self->_terminationCompletions removeAllObjects];
+            }
+            for (void (^block)(void) in completions) {
+                block();
+            }
+        });
     });
 }
 
@@ -432,8 +572,18 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
     }
     _serverInfo.serverCodecModeSupport = config.serverCodecModeSupport;
 
+    _renderer = myRenderer;
+    _instanceCallbacks = callbacks;
     renderer = myRenderer;
     _callbacks = callbacks;
+
+    [activeConnectionLock lock];
+    activeConnection = self;
+    [activeConnectionLock unlock];
+
+    [videoStatsLock lock];
+    memset(&lastVideoStats, 0, sizeof(lastVideoStats));
+    [videoStatsLock unlock];
 
     LiInitializeStreamConfiguration(&_streamConfig);
     _streamConfig.width = config.width;
@@ -498,13 +648,21 @@ void ClSetControllerLED(uint16_t controllerNumber, uint8_t r, uint8_t g, uint8_t
 -(void) main
 {
     [initLock lock];
-    LiStartConnection(&_serverInfo,
-                      &_streamConfig,
-                      &_clCallbacks,
-                      &_drCallbacks,
-                      &_arCallbacks,
-                      NULL, 0,
-                      NULL, 0);
+    if (self.terminated || [self isCancelled]) {
+        [_renderer stop];
+        [initLock unlock];
+        return;
+    }
+    int err = LiStartConnection(&_serverInfo,
+                                &_streamConfig,
+                                &_clCallbacks,
+                                &_drCallbacks,
+                                &_arCallbacks,
+                                NULL, 0,
+                                NULL, 0);
+    if (err != 0) {
+        [_renderer stop];
+    }
     [initLock unlock];
 }
 

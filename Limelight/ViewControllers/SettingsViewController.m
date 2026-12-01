@@ -219,7 +219,7 @@ BOOL isCustomResolution(CGSize res) {
             break;
             
         case CODEC_PREF_AV1:
-            [self.codecSelector setSelectedSegmentIndex:2];
+            [self.codecSelector setSelectedSegmentIndex:MIN((NSInteger)2, (NSInteger)self.codecSelector.numberOfSegments - 1)];
             break;
             
         case CODEC_PREF_HEVC:
@@ -246,6 +246,12 @@ BOOL isCustomResolution(CGSize res) {
     [self.btMouseSelector setSelectedSegmentIndex:currentSettings.btMouseSupport ? 1 : 0];
     [self.optimizeSettingsSelector setSelectedSegmentIndex:currentSettings.optimizeGames ? 1 : 0];
     [self.framePacingSelector setSelectedSegmentIndex:currentSettings.useFramePacing ? 1 : 0];
+    NSInteger frameBufferDepth = currentSettings.frameBufferDepth;
+    if (frameBufferDepth < 0 || frameBufferDepth > 3) {
+        frameBufferDepth = currentSettings.useFramePacing ? 1 : 0;
+    }
+    [self.frameBufferSelector setSelectedSegmentIndex:frameBufferDepth];
+    [self.framePacingSelector addTarget:self action:@selector(framePacingChanged) forControlEvents:UIControlEventValueChanged];
     [self.multiControllerSelector setSelectedSegmentIndex:currentSettings.multiController ? 1 : 0];
     [self.swapABXYButtonsSelector setSelectedSegmentIndex:currentSettings.swapABXYButtons ? 1 : 0];
     [self.audioOnPCSelector setSelectedSegmentIndex:currentSettings.playAudioOnPC ? 1 : 0];
@@ -263,6 +269,13 @@ BOOL isCustomResolution(CGSize res) {
     [self.bitrateSlider addTarget:self action:@selector(bitrateSliderMoved) forControlEvents:UIControlEventValueChanged];
     [self updateBitrateText];
     [self updateResolutionDisplayViewText];
+}
+
+- (void)framePacingChanged {
+    NSInteger depth = [self.frameBufferSelector selectedSegmentIndex];
+    if (depth == 0 || depth == 1) {
+        [self.frameBufferSelector setSelectedSegmentIndex:[self.framePacingSelector selectedSegmentIndex] == 1 ? 1 : 0];
+    }
 }
 
 - (void) touchModeChanged {
@@ -535,6 +548,7 @@ BOOL isCustomResolution(CGSize res) {
     uint32_t preferredCodec = [self getChosenCodecPreference];
     BOOL btMouseSupport = [self.btMouseSelector selectedSegmentIndex] == 1;
     BOOL useFramePacing = [self.framePacingSelector selectedSegmentIndex] == 1;
+    NSInteger frameBufferDepth = [self.frameBufferSelector selectedSegmentIndex];
     BOOL absoluteTouchMode = [self.touchModeSelector selectedSegmentIndex] == 1;
     BOOL statsOverlay = [self.statsOverlaySelector selectedSegmentIndex] == 1;
     BOOL enableHdr = [self.hdrSelector selectedSegmentIndex] == 1;
@@ -550,6 +564,7 @@ BOOL isCustomResolution(CGSize res) {
                            audioOnPC:audioOnPC
                       preferredCodec:preferredCodec
                       useFramePacing:useFramePacing
+                    frameBufferDepth:frameBufferDepth
                            enableHdr:enableHdr
                       btMouseSupport:btMouseSupport
                    absoluteTouchMode:absoluteTouchMode

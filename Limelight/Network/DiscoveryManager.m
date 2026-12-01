@@ -17,8 +17,33 @@
 
 #include <Limelight.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <netdb.h>
+
+static BOOL isLocalIPv4HostOrder(uint32_t addr) {
+    // 10.0.0.0/8 (RFC 1918)
+    if ((addr & 0xFF000000u) == 0x0A000000u) {
+        return YES;
+    }
+    // 172.16.0.0/12 (RFC 1918)
+    if ((addr & 0xFFF00000u) == 0xAC100000u) {
+        return YES;
+    }
+    // 192.168.0.0/16 (RFC 1918)
+    if ((addr & 0xFFFF0000u) == 0xC0A80000u) {
+        return YES;
+    }
+    // 127.0.0.0/8 (Loopback)
+    if ((addr & 0xFF000000u) == 0x7F000000u) {
+        return YES;
+    }
+    // 169.254.0.0/16 (Link-local)
+    if ((addr & 0xFFFF0000u) == 0xA9FE0000u) {
+        return YES;
+    }
+    return NO;
+}
 
 @implementation DiscoveryManager {
     NSMutableArray* _hostQueue;
@@ -79,6 +104,64 @@
     }
     
     return NO;
+}
+
++ (BOOL) isLANAddressString:(NSString*)addressPortString {
+    if (addressPortString.length == 0) {
+        return NO;
+    }
+
+    NSString* trimmed = [addressPortString stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) {
+        return NO;
+    }
+
+    // Handle raw unbracketed IPv6 literals directly before Utils' parser,
+    // which expects brackets around IPv6 addresses.
+    NSRange rawZoneRange = [trimmed rangeOfString:@"%"];
+    NSString* trimmedNoZone = (rawZoneRange.location != NSNotFound) ? [trimmed substringToIndex:rawZoneRange.location] : trimmed;
+    struct in6_addr rawIn6;
+    NSString* rawAddr = nil;
+    if (inet_pton(AF_INET6, [trimmedNoZone UTF8String], &rawIn6) == 1) {
+        rawAddr = trimmedNoZone;
+    } else {
+        rawAddr = [Utils addressPortStringToAddress:trimmed];
+        if (rawAddr.length == 0) {
+            return NO;
+        }
+        NSRange zoneRange = [rawAddr rangeOfString:@"%"];
+        if (zoneRange.location != NSNotFound) {
+            rawAddr = [rawAddr substringToIndex:zoneRange.location];
+        }
+    }
+
+    const char* addrCStr = [rawAddr UTF8String];
+    if (addrCStr == NULL) {
+        return NO;
+    }
+
+    struct in_addr in4;
+    if (inet_pton(AF_INET, addrCStr, &in4) == 1) {
+        return isLocalIPv4HostOrder(ntohl(in4.s_addr));
+    }
+
+    struct in6_addr in6;
+    if (inet_pton(AF_INET6, addrCStr, &in6) == 1) {
+        if (IN6_IS_ADDR_V4MAPPED(&in6)) {
+            uint32_t addr = ((uint32_t)in6.s6_addr[12] << 24)
+                          | ((uint32_t)in6.s6_addr[13] << 16)
+                          | ((uint32_t)in6.s6_addr[14] << 8)
+                          | ((uint32_t)in6.s6_addr[15]);
+            return isLocalIPv4HostOrder(addr);
+        }
+        return IN6_IS_ADDR_LOOPBACK(&in6)
+            || IN6_IS_ADDR_LINKLOCAL(&in6)
+            || IN6_IS_ADDR_SITELOCAL(&in6)
+            || (in6.s6_addr[0] & 0xFE) == 0xFC; // fc00::/7 ULA
+    }
+
+    NSString* lower = [rawAddr lowercaseString];
+    return [lower hasSuffix:@".local"] || [lower hasSuffix:@".local."];
 }
 
 // This ensures that only RFC 1918 IPv4 addresses can be passed to
@@ -284,6 +367,9 @@
         }
         if (host.externalAddress != nil) {
             existingHost.externalAddress = host.externalAddress;
+        }
+        if (host.httpsPort != 0) {
+            existingHost.httpsPort = host.httpsPort;
         }
         existingHost.activeAddress = host.activeAddress;
         existingHost.state = host.state;

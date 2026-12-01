@@ -35,7 +35,8 @@
     self.serverCert = host.serverCert;
     
     // Older clients stored a non-URL-escaped IPv6 string. Try to detect that and fix it up.
-    if (![self.ipv6Address containsString:@"["]) {
+    // Пустой/отсутствующий IPv6 не трогаем: иначе в БД попадает "(null):47989".
+    if (self.ipv6Address.length > 0 && ![self.ipv6Address containsString:@"["]) {
         self.ipv6Address = [Utils addressAndPortToAddressPortString:self.ipv6Address port:47989];
     }
     

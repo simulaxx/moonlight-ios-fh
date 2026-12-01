@@ -62,7 +62,7 @@
 
 - (NSString *)fullText {
     FHDiagLog *log = [FHDiagLog shared];
-    log.header = [NSString stringWithFormat:@"Журнал FogHub · %@\nПароли, логин, cookie, _csrf, _identity и PIN замаскированы.", [FHLogViewController appVersionLine]];
+    log.header = [NSString stringWithFormat:@"Журнал FogHub · %@\nПароли, логин, API-токен, two_factor_token, cookie, _csrf, _identity и PIN замаскированы.", [FHLogViewController appVersionLine]];
     return [log exportText];
 }
 

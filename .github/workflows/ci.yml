@@ -1,7 +1,8 @@
 name: CI
 
 # Форк FogHub: оригинальный CI для симуляторов переведён в ручной запуск, чтобы экономить минуты macOS в приватном репозитории.
-# Основной рабочий процесс форка описан в build-ipa.yml.
+# Основной рабочий процесс форка описан в build-ipa.yml (в артефакт прикладываются LICENSE.txt и SOURCE.txt).
+# Публичный Corresponding Source (GPLv3): https://github.com/simulaxx/moonlight-ios-fh (лицензия LICENSE.txt).
 on:
   workflow_dispatch:
 

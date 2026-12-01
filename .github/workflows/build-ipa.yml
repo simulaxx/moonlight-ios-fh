@@ -36,12 +36,19 @@ jobs:
       - name: Archive (Release, iphoneos, signing disabled)
         run: |
           set -o pipefail
+          set +e
           xcodebuild -project Moonlight.xcodeproj -scheme Moonlight -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' \
             -archivePath "$RUNNER_TEMP/Moonlight.xcarchive" \
             CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" PROVISIONING_PROFILE_SPECIFIER="" \
-            archive | tee "$RUNNER_TEMP/xcodebuild.log" | grep -E "error:|warning: .*FogHub|\*\* ARCHIVE" || true
+            archive > "$RUNNER_TEMP/xcodebuild.log" 2>&1
+          rc=$?
+          grep -E "error:|fatal error:|ld: |Undefined symbols|warning: .*(FogHub|MainFrameViewController|PairManager|HttpManager|LoadingFrameViewController)|\*\* ARCHIVE" "$RUNNER_TEMP/xcodebuild.log" || true
+          if [ "$rc" -ne 0 ]; then
+            tail -n 120 "$RUNNER_TEMP/xcodebuild.log"
+            exit "$rc"
+          fi
           test -d "$RUNNER_TEMP/Moonlight.xcarchive/Products/Applications/Moonlight.app"
 
       - name: Package Payload/*.app into unsigned .ipa
@@ -49,16 +56,22 @@ jobs:
           set -eu
           VERSION=$(/usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$RUNNER_TEMP/Moonlight.xcarchive/Products/Applications/Moonlight.app/Info.plist")
           SHORT_SHA=$(git rev-parse --short HEAD)
+          FULL_SHA=$(git rev-parse HEAD)
           IPA="Moonlight-FogHub-${VERSION}-${SHORT_SHA}-unsigned.ipa"
-          mkdir -p "$RUNNER_TEMP/pkg/Payload"
+          rm -rf "$RUNNER_TEMP/pkg" "$RUNNER_TEMP/artifact"
+          mkdir -p "$RUNNER_TEMP/pkg/Payload" "$RUNNER_TEMP/artifact"
           cp -R "$RUNNER_TEMP/Moonlight.xcarchive/Products/Applications/Moonlight.app" "$RUNNER_TEMP/pkg/Payload/"
-          (cd "$RUNNER_TEMP/pkg" && zip -qry "$GITHUB_WORKSPACE/$IPA" Payload)
-          ls -la "$IPA"
+          (cd "$RUNNER_TEMP/pkg" && zip -qry "$RUNNER_TEMP/artifact/$IPA" Payload)
+          cp "$GITHUB_WORKSPACE/LICENSE.txt" "$RUNNER_TEMP/artifact/LICENSE.txt"
+          printf 'Moonlight FogHub, GPLv3. Исходный код: https://github.com/simulaxx/moonlight-ios-fh (лицензия LICENSE.txt). Сборка из коммита %s.\n' "$FULL_SHA" > "$RUNNER_TEMP/artifact/SOURCE.txt"
+          ls -la "$RUNNER_TEMP/artifact"
+          cat "$RUNNER_TEMP/artifact/SOURCE.txt"
           echo "IPA=$IPA" >> "$GITHUB_ENV"
           {
             echo "### Unsigned IPA"
             echo ""
             echo "- File: \`$IPA\` (artifact **Moonlight-FogHub-unsigned-ipa**)"
+            echo "- License & Corresponding Source (GPLv3): https://github.com/simulaxx/moonlight-ios-fh (\`LICENSE.txt\` and \`SOURCE.txt\` included in artifact, commit \`$FULL_SHA\`)"
             echo "- Install with AltStore or Sideloadly (they sign it with your Apple ID)."
           } >> "$GITHUB_STEP_SUMMARY"
 
@@ -66,7 +79,10 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: Moonlight-FogHub-unsigned-ipa
-          path: ${{ env.IPA }}
+          path: |
+            ${{ runner.temp }}/artifact/${{ env.IPA }}
+            ${{ runner.temp }}/artifact/LICENSE.txt
+            ${{ runner.temp }}/artifact/SOURCE.txt
           if-no-files-found: error
           retention-days: 30
 

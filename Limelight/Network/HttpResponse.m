@@ -10,6 +10,33 @@
 #import "TemporaryApp.h"
 #import <libxml2/libxml/xmlreader.h>
 
+// Ключи XML-ответов, значения которых нельзя писать в системный журнал
+// (секреты сопряжения: salt/challengeresponse/pairingsecret и подобные).
+static BOOL IsSensitiveElementKey(NSString* key) {
+    static NSSet* sensitiveKeys;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        sensitiveKeys = [NSSet setWithObjects:@"salt", @"challengeresponse", @"plainchallengeresp",
+                         @"challengeresp", @"pairingsecret", @"clientpairingsecret",
+                         @"pin", @"token", @"accesstoken", @"secret", @"password", nil];
+    });
+    return [sensitiveKeys containsObject:key.lowercaseString];
+}
+
+static NSDictionary* RedactedElements(NSDictionary* elements) {
+    NSMutableDictionary* out = [NSMutableDictionary dictionaryWithCapacity:elements.count];
+    for (NSString* key in elements) {
+        id value = elements[key];
+        if (IsSensitiveElementKey(key)) {
+            out[key] = @"***";
+        }
+        else {
+            out[key] = value;
+        }
+    }
+    return out;
+}
+
 @implementation HttpResponse {
     NSMutableDictionary* _elements;
 }
@@ -95,7 +122,7 @@
     
     xmlFreeDoc(docPtr);
     
-    Log(LOG_D, @"Parsed XML data: %@", _elements);
+    Log(LOG_D, @"Parsed XML data: %@", RedactedElements(_elements));
 }
 
 @end
