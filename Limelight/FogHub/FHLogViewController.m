@@ -1,6 +1,7 @@
 //
 //  FHLogViewController.m
 //  Moonlight (форк FogHub)
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHLogViewController.h"

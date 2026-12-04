@@ -1,8 +1,7 @@
 //
 //  FHRegisterViewController.h
 //  Moonlight (форк FogHub)
-//
-//  Экран регистрации нового игрока через POST /gamer/user/register.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import <UIKit/UIKit.h>

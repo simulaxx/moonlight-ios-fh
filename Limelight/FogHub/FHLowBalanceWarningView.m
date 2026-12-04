@@ -2,7 +2,7 @@
 //  FHLowBalanceWarningView.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHLowBalanceWarningView.h"
@@ -97,8 +97,6 @@ typedef struct {
 
 @implementation FHLowBalanceWarningView
 
-#pragma mark - Metrics & Helpers
-
 + (UIFont *)titleFontForSize:(CGFloat)fontSize {
     return [UIFont systemFontOfSize:fontSize weight:UIFontWeightSemibold];
 }
@@ -166,8 +164,6 @@ typedef struct {
         CGContextFillRect(ctx, CGRectMake(16.5, 11.5, 1.5, 1.0));
     }];
 }
-
-#pragma mark - Lifecycle
 
 + (CGSize)preferredSizeForMaxWidth:(CGFloat)maxWidth {
     FHLowBalanceMetrics m = [self metricsForMaxWidth:maxWidth];
@@ -271,8 +267,6 @@ typedef struct {
     }
 }
 
-#pragma mark - Layout
-
 - (FHLowBalanceMetrics)currentMetrics {
     CGFloat width = CGRectGetWidth(self.bounds);
     return [[self class] metricsForMaxWidth:(width > 0.0 ? width : 0.0)];
@@ -353,8 +347,6 @@ typedef struct {
     [CATransaction commit];
 }
 
-#pragma mark - Text & Counter
-
 - (void)updateSubtitleWithMinutes:(NSInteger)displayN {
     if (_displayedMinutes == displayN && self.subLabel.text.length > 0) {
         return;
@@ -394,8 +386,6 @@ typedef struct {
     stepValue = MAX(0, MIN(_targetMinutes, stepValue));
     [self updateSubtitleWithMinutes:stepValue];
 }
-
-#pragma mark - Timers & Cleanup
 
 - (void)removeLayerAnimations {
     [self.layer removeAllAnimations];
@@ -441,8 +431,6 @@ typedef struct {
     self.subLabel.layer.opacity = 0.0f;
     self.subLabel.layer.transform = CATransform3DIdentity;
 }
-
-#pragma mark - Public API
 
 - (void)showWithRemainingMinutes:(NSInteger)minutes {
     [self showWithRemainingMinutes:minutes holdDuration:kFHDefaultHoldDuration];
@@ -498,7 +486,7 @@ typedef struct {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
 
-    // Итоговые model-значения, чтобы после завершения анимаций не было отката
+    // Задаём конечные значения слоёв заранее, чтобы после анимации не было отката.
     self.clipView.bounds = CGRectMake(0.0, 0.0, m.cardW, m.cardH);
     self.iconImageView.layer.opacity = 1.0f;
     self.titleLabel.layer.opacity = 1.0f;
@@ -506,7 +494,6 @@ typedef struct {
     self.subLabel.layer.opacity = 1.0f;
     self.subLabel.layer.transform = CATransform3DIdentity;
 
-    // 1-3. Полоса вырастает вниз (0..0.16), расширяется в блок иконки (0.16..0.34), раскрывается в карточку (0.34..0.62)
     CAKeyframeAnimation *clipAnim = [CAKeyframeAnimation animationWithKeyPath:@"bounds.size"];
     clipAnim.values = @[
         [NSValue valueWithCGSize:CGSizeMake(m.sliverW, 0.0)],
@@ -527,7 +514,6 @@ typedef struct {
     clipAnim.removedOnCompletion = YES;
     [self.clipView.layer addAnimation:clipAnim forKey:kFHClipBoundsAnimKey];
 
-    // 2б. Иконка кошелька проявляет opacity 0 -> 1 на 0.24..0.38
     CABasicAnimation *iconFade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     iconFade.fromValue = @(0.0);
     iconFade.toValue = @(1.0);
@@ -538,7 +524,6 @@ typedef struct {
     iconFade.removedOnCompletion = YES;
     [self.iconImageView.layer addAnimation:iconFade forKey:kFHIconOpacityAnimKey];
 
-    // 4. Заголовок въезжает справа налево на 0.54..0.76
     CAAnimationGroup *titleGroup = [self slideFadeGroupFromX:m.slideDx
                                                          toX:0.0
                                                  fromOpacity:0.0
@@ -549,7 +534,6 @@ typedef struct {
                                          removedOnCompletion:YES];
     [self.titleLabel.layer addAnimation:titleGroup forKey:kFHTitleGroupAnimKey];
 
-    // 5. Подзаголовок въезжает справа налево на 0.66..0.88
     CAAnimationGroup *subGroup = [self slideFadeGroupFromX:m.slideDx
                                                        toX:0.0
                                                fromOpacity:0.0
@@ -562,7 +546,6 @@ typedef struct {
 
     [CATransaction commit];
 
-    // 6. Дощёлкивание цифры минут на 0.66..0.94
     [self startDisplayLinkForTargetMinutes:targetMinutes];
     [self scheduleHideTimerWithDelay:(kFHEntranceTotalDuration + effectiveHold) token:token];
 }
@@ -641,7 +624,7 @@ typedef struct {
         [strongSelf finishHideTransition];
     }];
 
-    // Конечные model-значения закрытого состояния
+    // Задаём конечные значения слоёв, чтобы после анимации не было отката.
     self.subLabel.layer.opacity = 0.0f;
     self.subLabel.layer.transform = CATransform3DMakeTranslation(m.hideDx, 0.0, 0.0);
     self.titleLabel.layer.opacity = 0.0f;
@@ -649,7 +632,6 @@ typedef struct {
     self.iconImageView.layer.opacity = 0.0f;
     self.clipView.bounds = CGRectMake(0.0, 0.0, m.sliverW, 0.0);
 
-    // 1. Подзаголовок уходит вправо и гаснет (0.00..0.16)
     CAAnimationGroup *subGroup = [self slideFadeGroupFromX:startSubTx
                                                        toX:m.hideDx
                                                fromOpacity:startSubOpacity
@@ -660,7 +642,6 @@ typedef struct {
                                        removedOnCompletion:NO];
     [self.subLabel.layer addAnimation:subGroup forKey:kFHSubGroupAnimKey];
 
-    // 2. Заголовок уходит вправо и гаснет (0.08..0.24)
     CAAnimationGroup *titleGroup = [self slideFadeGroupFromX:startTitleTx
                                                          toX:m.hideDx
                                                  fromOpacity:startTitleOpacity
@@ -671,7 +652,6 @@ typedef struct {
                                          removedOnCompletion:NO];
     [self.titleLabel.layer addAnimation:titleGroup forKey:kFHTitleGroupAnimKey];
 
-    // 4. Иконка гаснет (0.33..0.43)
     CABasicAnimation *iconFade = [CABasicAnimation animationWithKeyPath:@"opacity"];
     iconFade.fromValue = @(startIconOpacity);
     iconFade.toValue = @(0.0);
@@ -682,7 +662,6 @@ typedef struct {
     iconFade.removedOnCompletion = NO;
     [self.iconImageView.layer addAnimation:iconFade forKey:kFHIconOpacityAnimKey];
 
-    // 3, 5, 6. Схлопывание карточки: cardW -> barW (0.17..0.39), barW -> sliverW (0.39..0.51), cardH -> 0 (0.51..0.65)
     CGFloat barStepW = MIN(startClipSize.width, m.barW);
     CGFloat sliverStepW = MIN(barStepW, m.sliverW);
     CAKeyframeAnimation *clipAnim = [CAKeyframeAnimation animationWithKeyPath:@"bounds.size"];

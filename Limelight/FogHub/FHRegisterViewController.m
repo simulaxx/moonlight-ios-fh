@@ -1,6 +1,7 @@
 //
 //  FHRegisterViewController.m
 //  Moonlight (форк FogHub)
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHRegisterViewController.h"
@@ -79,8 +80,6 @@ typedef NS_ENUM(NSInteger, FHRegSection) {
 - (void)switchChanged:(UISwitch *)sw {
     if (sw.tag == 2) self.alignAgreed = sw.isOn;
 }
-
-#pragma mark - Таблица
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return FHRegSectionCount;

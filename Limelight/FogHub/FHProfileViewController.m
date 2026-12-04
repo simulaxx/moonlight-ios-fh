@@ -1,15 +1,14 @@
 //
 //  FHProfileViewController.m
 //  Moonlight (форк FogHub)
-//
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHProfileViewController.h"
+#import "FHBalanceViewController.h"
+#import "FHLogViewController.h"
 #import "FHClient.h"
 #import "FHActions.h"
-
-#pragma mark - Выбор региона
 
 @interface FHRegionPickerViewController () <UISearchBarDelegate>
 @property (nonatomic, strong, nullable) NSNumber *selectedRegionId;
@@ -172,8 +171,6 @@
 
 @end
 
-#pragma mark - Профиль и настройки
-
 typedef NS_ENUM(NSInteger, FHProfileSection) {
     FHProfileSectionInfo = 0,
     FHProfileSectionSecurity,
@@ -282,8 +279,6 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     }];
 }
 
-#pragma mark - Переключатели
-
 - (void)switchToggled:(UISwitch *)sw {
     NSInteger tag = sw.tag;
     BOOL on = sw.isOn;
@@ -317,8 +312,6 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     }
 }
 
-#pragma mark - Таблица
-
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return FHProfileSectionCount;
 }
@@ -327,7 +320,7 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     switch (section) {
         case FHProfileSectionInfo: return 6;
         case FHProfileSectionSecurity: return 6;
-        case FHProfileSectionClient: return 2;
+        case FHProfileSectionClient: return 3;
         case FHProfileSectionNotifications: return self.notifications ? 6 : 1;
         default: return 0;
     }
@@ -394,7 +387,7 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
         switch (ip.row) {
             case 0: return [self infoCellTitle:@"Логин" detail:(u.login.length ? u.login : @"-") selectable:NO disclosure:NO];
             case 1: return [self infoCellTitle:@"ID пользователя" detail:(u.userId > 0 ? [NSString stringWithFormat:@"%ld", (long)u.userId] : @"-") selectable:NO disclosure:NO];
-            case 2: return [self infoCellTitle:@"Баланс" detail:(u ? [NSString stringWithFormat:@"%@ ₽", [u formattedBalanceRub]] : @"-") selectable:NO disclosure:NO];
+            case 2: return [self infoCellTitle:@"Баланс" detail:(u ? [NSString stringWithFormat:@"%@ ₽", [u formattedBalanceRub]] : @"-") selectable:YES disclosure:YES];
             case 3: {
                 NSString *reg = u.regionName.length ? u.regionName : (u.region ? [NSString stringWithFormat:@"ID %@", u.region] : @"-");
                 return [self infoCellTitle:@"Регион" detail:reg selectable:YES disclosure:YES];
@@ -438,9 +431,13 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     if (ip.section == FHProfileSectionClient) {
         switch (ip.row) {
             case 0: return [self switchCellTitle:@"Продолжить в Moonlight" on:u.resume tag:201 enabled:(u != nil)];
-            default: {
+            case 1: {
                 NSString *iv = (u && u.interval > 0) ? [NSString stringWithFormat:@"%ld мин", (long)u.interval] : @"-";
                 return [self infoCellTitle:@"Интервал обновления плагина" detail:iv selectable:(u != nil) disclosure:YES];
+            }
+            default: {
+                UITableViewCell *cell = [self infoCellTitle:@"Журнал диагностики" detail:@"" selectable:YES disclosure:YES];
+                return cell;
             }
         }
     }
@@ -471,7 +468,11 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     __weak FHProfileViewController *weakSelf = self;
 
     if (ip.section == FHProfileSectionInfo) {
-        if (ip.row == 3 && self.user) {
+        if (ip.row == 2) {
+            FHBalanceViewController *bal = [FHBalanceViewController new];
+            bal.onBalanceChange = ^{ [weakSelf reloadAll]; };
+            [self.navigationController pushViewController:bal animated:YES];
+        } else if (ip.row == 3 && self.user) {
             FHRegionPickerViewController *picker = [[FHRegionPickerViewController alloc] initWithSelectedRegionId:self.user.region];
             picker.onSelect = ^(NSNumber *regionId, NSString *regionName) {
                 [weakSelf patchUser:@{@"region": regionId ?: [NSNull null]} revertSwitch:nil oldValue:NO];
@@ -498,8 +499,12 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
         return;
     }
 
-    if (ip.section == FHProfileSectionClient && ip.row == 1 && self.user) {
-        [self promptIntervalFromCell:[tableView cellForRowAtIndexPath:ip]];
+    if (ip.section == FHProfileSectionClient) {
+        if (ip.row == 1 && self.user) {
+            [self promptIntervalFromCell:[tableView cellForRowAtIndexPath:ip]];
+        } else if (ip.row == 2) {
+            [FHLogViewController presentFrom:self];
+        }
         return;
     }
 

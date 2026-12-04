@@ -1,8 +1,7 @@
 //
 //  FHGamesViewController.m
 //  Moonlight (форк FogHub)
-//
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHGamesViewController.h"
@@ -10,7 +9,7 @@
 #import "FHImageCache.h"
 #import "FHActions.h"
 
-static const CGSize kLogo = {92, 35};   // Уменьшенная обложка Steam 231x87
+static const CGSize kLogo = {92, 35};
 static const NSInteger kGamesPerPage = 24;
 
 static NSString * _Nullable FHThumbnailURLForGame(FHGame *g) {
@@ -31,11 +30,9 @@ static NSString * _Nullable FHHeaderURLForGame(FHGame *g) {
     return [[FHClient shared] cachedLogoForGameId:g.gameId];
 }
 
-#pragma mark - Каталог и список игр
-
 @interface FHGamesViewController () <UISearchBarDelegate>
 @property (nonatomic) BOOL searchMode;
-@property (nonatomic, strong) NSArray<FHGame *> *all;       // Полный список для локального фильтра
+@property (nonatomic, strong) NSArray<FHGame *> *all;
 @property (nonatomic, strong) NSMutableArray<FHGame *> *rows;
 @property (nonatomic, strong, nullable) UISegmentedControl *modeControl;
 @property (nonatomic, strong) UISearchBar *searchBar;
@@ -315,8 +312,6 @@ static NSString * _Nullable FHHeaderURLForGame(FHGame *g) {
     }
 }
 
-#pragma mark - Таблица
-
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if ([self needsAuthForFavoritesWithQuery:[self trimmedQuery]]) return 1;
     if (self.rows.count == 0) return 1;
@@ -493,8 +488,6 @@ static NSString * _Nullable FHHeaderURLForGame(FHGame *g) {
 }
 
 @end
-
-#pragma mark - Детальная карточка игры
 
 typedef NS_ENUM(NSInteger, FHGameDetailSection) {
     FHGameDetailSectionInfo = 0,
@@ -693,8 +686,6 @@ typedef NS_ENUM(NSInteger, FHGameDetailSection) {
 
     [self.tableView reloadData];
 }
-
-#pragma mark - Таблица карточки игры
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return FHGameDetailSectionCount;

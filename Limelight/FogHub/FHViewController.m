@@ -1,22 +1,20 @@
 //
 //  FHViewController.m
 //  Moonlight (форк FogHub)
-//
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHViewController.h"
-#import "FHPcViewController.h"
+#import "FHPcListViewController.h"
 #import "FHProfileViewController.h"
 #import "FHClient.h"
-#import "FHKeychain.h"
 #import "FHActions.h"
-#import "FHPingService.h"
 #import "FHGamesViewController.h"
-#import "FHImageCache.h"
 #import "FHAutoPair.h"
 #import "FHLogViewController.h"
 #import "FHSessionsViewController.h"
+#import "FHMyBookingsViewController.h"
+#import "FHBalanceViewController.h"
 
 static NSString * _Nullable FHSessionIncomeText(FHSession *s) {
     return [s formattedIncomeGamer];
@@ -28,32 +26,23 @@ static NSString *FHSessionPcLabel(FHSession *s) {
     return [NSString stringWithFormat:@"Сессия #%ld", (long)s.sessionId];
 }
 
-typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, FHSectionPcs, FHSectionLogout, FHSectionCount };
+typedef NS_ENUM(NSInteger, FHSection) {
+    FHSectionActions = 0,
+    FHSectionAccount,
+    FHSectionSession,
+    FHSectionLogout,
+    FHSectionCount,
+};
 
-@interface FHViewController () <UISearchBarDelegate>
-@property (nonatomic, strong) UISegmentedControl *modeControl;
-@property (nonatomic, strong) UISearchBar *searchBar;
-@property (nonatomic, strong) UIButton *gameButton;
-@property (nonatomic, strong) UIButton *regionButton;
-@property (nonatomic, strong) UIStackView *headerStack;
-@property (nonatomic) FHListMode currentMode;
-@property (nonatomic, strong, nullable) FHGame *gameFilter;       // Фильтр списка ПК по игре (GET /gamer/pc?gameId=)
-@property (nonatomic, strong, nullable) NSNumber *regionFilterId; // Фильтр по региону (GET /gamer/pc?region=)
-@property (nonatomic, copy, nullable) NSString *regionFilterName;
-@property (nonatomic, strong) NSMutableArray<FHPc *> *pcs;
-@property (nonatomic) NSInteger totalCount;
+@interface FHViewController ()
 @property (nonatomic, strong) NSArray<FHSession *> *activeSessions;
 @property (nonatomic, strong) NSArray<FHSession *> *unreviewedSessions;
 @property (nonatomic) NSInteger sessionsTotalCount;
 @property (nonatomic, copy, nullable) NSString *sessionsError;
 @property (nonatomic) BOOL needsManual2FA;
-@property (nonatomic, strong) NSTimer *pingTimer;
-@property (nonatomic) NSInteger page;
-@property (nonatomic) BOOL hasMore, loading;
-@property (nonatomic) NSUInteger listRequestToken;
 @property (nonatomic) NSUInteger accountRequestToken;
 @property (nonatomic) NSInteger pendingBookPcId;
-@property (nonatomic, copy) NSString *pendingBookPin;
+@property (nonatomic, copy, nullable) NSString *pendingBookPin;
 @property (nonatomic) BOOL pendingPairActive;
 @property (nonatomic) BOOL pendingPairBooked;
 @end
@@ -64,7 +53,7 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
     [self presentFrom:presenter bookPcId:0 pin:nil];
 }
 
-+ (void)presentFrom:(UIViewController *)presenter bookPcId:(NSInteger)pcId pin:(NSString *)pin {
++ (void)presentFrom:(UIViewController *)presenter bookPcId:(NSInteger)pcId pin:(nullable NSString *)pin {
     FHViewController *vc = [[FHViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
     vc.pendingBookPcId = pcId;
     vc.pendingBookPin = pin;
@@ -77,98 +66,29 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"FogHub";
-    self.pcs = [NSMutableArray array];
     self.activeSessions = @[];
     self.unreviewedSessions = @[];
     self.sessionsTotalCount = -1;
-    self.totalCount = -1;
-    self.page = 1;
-    self.currentMode = FHListModeFH;
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone target:self action:@selector(close)];
-    UIBarButtonItem *refresh = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(reloadAll)];
-    refresh.accessibilityLabel = @"Обновить";
-    UIBarButtonItem *games = [[UIBarButtonItem alloc] initWithTitle:@"Игры" style:UIBarButtonItemStylePlain target:self action:@selector(pickGame)];
-    games.accessibilityLabel = @"Поиск по игре";
-    self.navigationItem.rightBarButtonItems = @[refresh, games];
 
-    self.modeControl = [[UISegmentedControl alloc] initWithItems:@[@"FH", @"Все", @"Избранные"]];
-    self.modeControl.selectedSegmentIndex = 0;
-    [self.modeControl addTarget:self action:@selector(modeChanged) forControlEvents:UIControlEventValueChanged];
-
-    self.searchBar = [[UISearchBar alloc] init];
-    self.searchBar.placeholder = @"Имя ПК, например 2c2X";
-    self.searchBar.autocapitalizationType = UITextAutocapitalizationTypeNone;
-    self.searchBar.searchBarStyle = UISearchBarStyleMinimal;
-    self.searchBar.delegate = self;
-
-    UIButtonConfiguration *gcfg = [UIButtonConfiguration tintedButtonConfiguration];
-    gcfg.imagePadding = 8;
-    gcfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
-    self.gameButton = [UIButton buttonWithConfiguration:gcfg primaryAction:nil];
-    self.gameButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
-    [self.gameButton addTarget:self action:@selector(gameButtonTapped) forControlEvents:UIControlEventTouchUpInside];
-
-    UIButtonConfiguration *rcfg = [UIButtonConfiguration tintedButtonConfiguration];
-    rcfg.cornerStyle = UIButtonConfigurationCornerStyleMedium;
-    rcfg.titleLineBreakMode = NSLineBreakByTruncatingTail;
-    self.regionButton = [UIButton buttonWithConfiguration:rcfg primaryAction:nil];
-    self.regionButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
-    [self.regionButton addTarget:self action:@selector(regionButtonTapped) forControlEvents:UIControlEventTouchUpInside];
-
-    UIStackView *filterRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.regionButton]];
-    filterRow.axis = UILayoutConstraintAxisHorizontal;
-    filterRow.spacing = 6;
-    filterRow.distribution = UIStackViewDistributionFillEqually;
-
-    [self updateGameButton];
-    [self updateFilterRow];
-
-    self.headerStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.modeControl, self.searchBar, self.gameButton, filterRow]];
-    self.headerStack.axis = UILayoutConstraintAxisVertical;
-    self.headerStack.spacing = 6;
-    self.headerStack.layoutMargins = UIEdgeInsetsMake(8, 16, 4, 16);
-    self.headerStack.layoutMarginsRelativeArrangement = YES;
-    self.headerStack.frame = CGRectMake(0, 0, MAX(self.view.bounds.size.width, 320.0), 184);
-    self.tableView.tableHeaderView = self.headerStack;
+    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                                         target:self
+                                                                                         action:@selector(close)];
+    [self updateRightBarButtons];
 
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(reloadAll) forControlEvents:UIControlEventValueChanged];
 
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(pingUpdated:) name:FHPingUpdatedNotification object:nil];
     [self reloadAll];
-}
-
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
-    if (self.headerStack) {
-        CGFloat w = self.tableView.bounds.size.width;
-        if (w > 0) {
-            CGSize fit = [self.headerStack systemLayoutSizeFittingSize:CGSizeMake(w, UILayoutFittingCompressedSize.height)
-                                         withHorizontalFittingPriority:UILayoutPriorityRequired
-                                               verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
-            if (fabs(self.headerStack.frame.size.height - fit.height) > 1.0 || fabs(self.headerStack.frame.size.width - w) > 1.0) {
-                CGRect f = self.headerStack.frame;
-                f.size = CGSizeMake(w, fit.height);
-                self.headerStack.frame = f;
-                self.tableView.tableHeaderView = self.headerStack;
-            }
-        }
-    }
-}
-
-- (void)dealloc {
-    [[NSNotificationCenter defaultCenter] removeObserver:self];
-    [_pingTimer invalidate];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [self updateRightBarButtons];
     [self.tableView reloadData];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
-    [self startPingTimer];
     if (self.pendingBookPcId > 0) {
         // Пришли из диалога сопряжения Moonlight: PIN уже на экране, сразу предлагаем бронь с ним.
         NSInteger pcId = self.pendingBookPcId;
@@ -208,13 +128,6 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
     }
 }
 
-- (void)viewWillDisappear:(BOOL)animated {
-    [super viewWillDisappear:animated];
-    [self.pingTimer invalidate];
-    self.pingTimer = nil;
-    [[FHPingService shared] cancelPending];
-}
-
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
     if (self.pendingPairActive && !self.pendingPairBooked &&
@@ -232,57 +145,64 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
-+ (NSString *)labelForMode:(FHListMode)mode {
-    switch (mode) {
-        case FHListModeAll: return @"Все FH";
-        case FHListModePowerful: return @"Мощные";
-        case FHListModeValue: return @"Выгодные";
-        case FHListModePopular: return @"Популярные";
-        case FHListModeFavorites: return @"Избранные";
-        case FHListModeFH: return @"FH";
-        case FHListModePowerfulFH: return @"Мощные FH";
+- (void)updateRightBarButtons {
+    UIBarButtonItem *refresh = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
+                                                                             target:self
+                                                                             action:@selector(reloadAll)];
+    refresh.accessibilityLabel = @"Обновить";
+    if (![FHClient shared].hasStoredAuth) {
+        UIBarButtonItem *logItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"doc.text"]
+                                                                    style:UIBarButtonItemStylePlain
+                                                                   target:self
+                                                                   action:@selector(openLogs)];
+        logItem.accessibilityLabel = @"Журнал диагностики";
+        self.navigationItem.rightBarButtonItems = @[refresh, logItem];
+    } else {
+        self.navigationItem.rightBarButtonItems = @[refresh];
     }
-    return @"FH";
 }
 
-- (void)selectMode:(FHListMode)mode {
-    self.currentMode = mode;
-    switch (mode) {
-        case FHListModeFH: self.modeControl.selectedSegmentIndex = 0; break;
-        case FHListModeAll: self.modeControl.selectedSegmentIndex = 1; break;
-        case FHListModeFavorites: self.modeControl.selectedSegmentIndex = 2; break;
-        default: self.modeControl.selectedSegmentIndex = UISegmentedControlNoSegment; break;
-    }
-    [self updateFilterRow];
-    [self reloadPcsReset:YES];
+- (void)openLogs {
+    [FHLogViewController presentFrom:self];
 }
 
-- (void)updateFilterRow {
-    UIButtonConfiguration *rcfg = self.regionButton.configuration;
-    rcfg.title = self.regionFilterName.length
-        ? [NSString stringWithFormat:@"Регион: %@", self.regionFilterName]
-        : (self.regionFilterId ? [NSString stringWithFormat:@"Регион: ID %@", self.regionFilterId] : @"Регион: все");
-    rcfg.image = [UIImage systemImageNamed:@"mappin.and.ellipse"];
-    rcfg.imagePadding = 5;
-    self.regionButton.configuration = rcfg;
+- (void)pickGameTapped {
+    FHGamesViewController *g = [[FHGamesViewController alloc] initForSearch];
+    __weak FHViewController *weakSelf = self;
+    g.onPick = ^(FHGame *game) {
+        FHViewController *s = weakSelf;
+        if (!s || !game) return;
+        FHPcListViewController *listVC = [[FHPcListViewController alloc] initWithInitialGameFilter:game];
+        listVC.onSessionOrBalanceChange = ^{ [weakSelf reloadAccount]; };
+        [s.navigationController pushViewController:listVC animated:YES];
+    };
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:g];
+    nav.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:nav animated:YES completion:nil];
 }
 
-#pragma mark - Загрузка
+- (void)pickPcTapped {
+    FHPcListViewController *listVC = [[FHPcListViewController alloc] initWithInitialGameFilter:nil];
+    __weak FHViewController *weakSelf = self;
+    listVC.onSessionOrBalanceChange = ^{ [weakSelf reloadAccount]; };
+    [self.navigationController pushViewController:listVC animated:YES];
+}
 
 - (void)reloadAll {
     [self reloadAccount];
-    [self reloadPcsReset:YES];
 }
 
 - (void)reloadAccount {
     FHClient *c = [FHClient shared];
     NSUInteger token = ++self.accountRequestToken;
+    [self updateRightBarButtons];
     if (!c.hasStoredAuth) {
         self.activeSessions = @[];
         self.unreviewedSessions = @[];
         self.sessionsTotalCount = -1;
         self.sessionsError = nil;
         self.needsManual2FA = NO;
+        [self.refreshControl endRefreshing];
         [self.tableView reloadData];
         return;
     }
@@ -291,8 +211,12 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
         FHViewController *s = weakSelf;
         if (!s || s.accountRequestToken != token) return;
         s.needsManual2FA = (err && [err.userInfo[FHRequires2FAErrorKey] boolValue] && c.pendingTwoFactorToken.length > 0);
+        [s updateRightBarButtons];
         [s.tableView reloadData];
-        if (err.code == 401 || s.needsManual2FA) return;
+        if (err.code == 401 || s.needsManual2FA) {
+            [s.refreshControl endRefreshing];
+            return;
+        }
 
         __block FHSessionListPage *activePage = nil;
         __block NSError *activeErr = nil;
@@ -325,6 +249,9 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
             } else if (activeErr || finishedErr) {
                 s2.sessionsError = (activeErr ?: finishedErr).localizedDescription ?: @"Не удалось загрузить сессии";
             }
+            if (activeDone && finishedDone) {
+                [s2.refreshControl endRefreshing];
+            }
             [s2.tableView reloadData];
         };
 
@@ -355,79 +282,6 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
     }];
 }
 
-- (void)reloadPcsReset:(BOOL)reset {
-    if (!reset && self.loading) return;
-    NSInteger targetPage = reset ? 1 : MAX(self.page + 1, 1);
-    NSUInteger token = ++self.listRequestToken;
-    if (self.currentMode == FHListModeFavorites && ![FHClient shared].hasStoredAuth) {
-        self.loading = NO;
-        self.page = 1;
-        [self.pcs removeAllObjects];
-        self.totalCount = 0;
-        self.hasMore = NO;
-        [self.tableView reloadData];
-        [self.refreshControl endRefreshing];
-        return;
-    }
-    self.loading = YES;
-    __weak FHViewController *weakSelf = self;
-    NSString *q = [self.searchBar.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSNumber *gid = self.gameFilter ? @(self.gameFilter.gameId) : nil;
-    [[FHClient shared] fetchList:self.currentMode page:targetPage search:q regionId:self.regionFilterId gameId:gid expandGames:NO
-                      completion:^(FHPcListPage *pageResult, NSError *err) {
-        FHViewController *s = weakSelf;
-        if (!s || s.listRequestToken != token) return;
-        s.loading = NO;
-        [s.refreshControl endRefreshing];
-        if (err || !pageResult) {
-            [s.tableView reloadData];
-            [FHActions showError:err.localizedDescription ?: @"Не удалось загрузить список ПК" from:s];
-            return;
-        }
-        s.page = targetPage;
-        if (reset) [s.pcs removeAllObjects];
-        [s.pcs addObjectsFromArray:pageResult.items];
-        s.totalCount = pageResult.totalCount;
-        s.hasMore = pageResult.hasMore;
-        [s.tableView reloadData];
-        dispatch_async(dispatch_get_main_queue(), ^{
-            FHViewController *s2 = weakSelf;
-            if (s2 && s2.listRequestToken == token) [s2 pingVisible:NO];
-        });
-    }];
-}
-
-- (void)modeChanged {
-    switch (self.modeControl.selectedSegmentIndex) {
-        case 1: [self selectMode:FHListModeAll]; break;
-        case 2: [self selectMode:FHListModeFavorites]; break;
-        default: [self selectMode:FHListModeFH]; break;
-    }
-}
-
-- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
-    [searchBar resignFirstResponder];
-    [self reloadPcsReset:YES];
-}
-
-- (void)searchBarCancelButtonClicked:(UISearchBar *)searchBar {
-    searchBar.text = @"";
-    [searchBar resignFirstResponder];
-    [self reloadPcsReset:YES];
-}
-
-#pragma mark - Фильтры по игре и региону
-
-- (void)updateGameButton {
-    UIButtonConfiguration *cfg = self.gameButton.configuration;
-    cfg.title = self.gameFilter ? [NSString stringWithFormat:@"Каталог игр: %@", self.gameFilter.name] : @"Каталог игр";
-    cfg.subtitle = self.gameFilter ? @"Показаны ПК с этой игрой · нажмите, чтобы сменить или сбросить" : nil;
-    UIImage *logo = self.gameFilter.logoURL ? [[FHImageCache shared] cachedImageForURL:self.gameFilter.logoURL] : nil;
-    cfg.image = logo ? [FHImageCache thumbnail:logo size:CGSizeMake(53, 20)] : [UIImage systemImageNamed:@"gamecontroller"];
-    self.gameButton.configuration = cfg;
-    self.gameButton.accessibilityLabel = cfg.title;
-}
-
 - (void)closeSessionAccessoryTapped:(UIButton *)sender {
     NSInteger tag = sender.tag;
     if (tag < 0 || (NSUInteger)tag >= self.activeSessions.count) return;
@@ -439,115 +293,30 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
     }];
 }
 
-- (void)gameButtonTapped {
-    if (!self.gameFilter) { [self pickGame]; return; }
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:self.gameFilter.name message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak FHViewController *weakSelf = self;
-    [a addAction:[UIAlertAction actionWithTitle:@"Выбрать другую игру" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { [weakSelf pickGame]; }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Сбросить фильтр" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) { [weakSelf setGame:nil]; }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
-    a.popoverPresentationController.sourceView = self.gameButton;
-    a.popoverPresentationController.sourceRect = self.gameButton.bounds;
-    [self presentViewController:a animated:YES completion:nil];
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return FHSectionCount;
 }
-
-- (void)pickGame {
-    FHGamesViewController *g = [[FHGamesViewController alloc] initForSearch];
-    __weak FHViewController *weakSelf = self;
-    g.onPick = ^(FHGame *game) { [weakSelf setGame:game]; };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:g];
-    [self presentViewController:nav animated:YES completion:nil];
-}
-
-- (void)setGame:(FHGame *)game {
-    self.gameFilter = game;
-    [self updateGameButton];
-    if (game.logoURL) {
-        __weak FHViewController *weakSelf = self;
-        [[FHImageCache shared] imageForURL:game.logoURL completion:^(UIImage *img) { [weakSelf updateGameButton]; }];
-    }
-    [self reloadPcsReset:YES];
-}
-
-- (void)regionButtonTapped {
-    FHRegionPickerViewController *picker = [[FHRegionPickerViewController alloc] initWithSelectedRegionId:self.regionFilterId];
-    picker.clearOptionTitle = @"Все регионы (сбросить)";
-    __weak FHViewController *weakSelf = self;
-    picker.onSelect = ^(NSNumber *regionId, NSString *regionName) {
-        weakSelf.regionFilterId = regionId;
-        weakSelf.regionFilterName = regionName;
-        [weakSelf updateFilterRow];
-        [weakSelf reloadPcsReset:YES];
-    };
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:picker];
-    [self presentViewController:nav animated:YES completion:nil];
-}
-
-#pragma mark - Живой пинг с устройства
-
-/// Замеряется время TCP-подключения от телефона к порту Moonlight на ПК (см. FHPingService.h).
-- (void)startPingTimer {
-    [self.pingTimer invalidate];
-    __weak FHViewController *weakSelf = self;
-    self.pingTimer = [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *t) {
-        FHViewController *s = weakSelf; if (!s) { [t invalidate]; return; }
-        [s pingVisible:NO];
-        [s refreshVisiblePcRows];   // Обновляем подписи давности («N с назад»)
-    }];
-    [self pingVisible:NO];
-}
-
-- (NSArray<NSIndexPath *> *)visiblePcRows {
-    NSMutableArray *rows = [NSMutableArray array];
-    for (NSIndexPath *ip in self.tableView.indexPathsForVisibleRows) {
-        if (ip.section == FHSectionPcs && (NSUInteger)ip.row < self.pcs.count) [rows addObject:ip];
-    }
-    return rows;
-}
-
-- (void)pingVisible:(BOOL)force {
-    if (!self.view.window) return;
-    NSMutableArray *ids = [NSMutableArray array];
-    for (NSIndexPath *ip in [self visiblePcRows]) [ids addObject:@(self.pcs[ip.row].pcId)];
-    [[FHPingService shared] requestPcs:ids force:force];
-}
-
-- (void)refreshVisiblePcRows {
-    for (NSIndexPath *ip in [self visiblePcRows]) {
-        UITableViewCell *cell = [self.tableView cellForRowAtIndexPath:ip];
-        if (cell) [self configurePcCell:cell pc:self.pcs[ip.row]];
-    }
-}
-
-- (void)pingUpdated:(NSNotification *)n {
-    [self refreshVisiblePcRows];
-}
-
-- (void)scrollViewDidEndDecelerating:(UIScrollView *)scrollView { [self pingVisible:NO]; }
-- (void)scrollViewDidEndDragging:(UIScrollView *)scrollView willDecelerate:(BOOL)decelerate { if (!decelerate) [self pingVisible:NO]; }
-
-#pragma mark - Таблица
-
-- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return FHSectionCount; }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     FHClient *c = [FHClient shared];
     switch (section) {
+        case FHSectionActions:
+            return 1;
         case FHSectionAccount:
-            if (!c.hasStoredAuth) return 4;
-            return self.needsManual2FA ? 2 : 3;
-        case FHSectionLogout: return c.hasStoredAuth ? 1 : 0;
+            if (!c.hasStoredAuth) return 3;
+            return self.needsManual2FA ? 1 : 2;
         case FHSectionSession: {
             if (!c.hasStoredAuth || self.needsManual2FA) return 0;
             return (NSInteger)self.activeSessions.count
                  + (NSInteger)self.unreviewedSessions.count
                  + (self.sessionsError.length > 0 ? 1 : 0)
-                 + 1;
+                 + 2;
         }
-        case FHSectionPcs: return (NSInteger)self.pcs.count + (self.hasMore ? 1 : 0);
-        default: break;
+        case FHSectionLogout:
+            return c.hasStoredAuth ? 1 : 0;
+        default:
+            return 0;
     }
-    return 0;
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
@@ -557,188 +326,241 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
             FHClient *c = [FHClient shared];
             return (c.hasStoredAuth && !self.needsManual2FA) ? @"Сессии" : nil;
         }
-        case FHSectionPcs:
-            return self.totalCount >= 0
-                ? [NSString stringWithFormat:@"Компьютеры (%ld)", (long)self.totalCount]
-                : @"Компьютеры";
-        default: break;
+        default: return nil;
     }
-    return nil;
 }
 
-- (UITableViewCell *)cellWithId:(NSString *)rid style:(UITableViewCellStyle)style {
-    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:rid];
-    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:style reuseIdentifier:rid];
-    cell.textLabel.textColor = [UIColor labelColor];
-    cell.textLabel.numberOfLines = 1;
-    cell.imageView.image = nil;
-    cell.detailTextLabel.text = nil;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.detailTextLabel.numberOfLines = 1;
-    cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.accessoryView = nil;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+- (BOOL)tableView:(UITableView *)tableView shouldHighlightRowAtIndexPath:(NSIndexPath *)indexPath {
+    return indexPath.section != FHSectionActions;
+}
+
+- (UIButton *)primaryActionButtonWithConfig:(UIButtonConfiguration *)cfg
+                                      title:(NSString *)title
+                                   subtitle:(NSString *)subtitle
+                                 symbolName:(NSString *)symbolName
+                                     action:(SEL)action {
+    cfg.buttonSize = UIButtonConfigurationSizeLarge;
+    cfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+    cfg.title = title;
+    cfg.subtitle = subtitle;
+    cfg.titleAlignment = UIButtonConfigurationTitleAlignmentLeading;
+    cfg.image = [UIImage systemImageNamed:symbolName];
+    cfg.imagePadding = 10;
+    UIButton *btn = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
+    btn.contentHorizontalAlignment = UIControlContentHorizontalAlignmentLeading;
+    [btn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (UITableViewCell *)actionsCellForTableView:(UITableView *)tableView {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"actions"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"actions"];
+        cell.backgroundColor = [UIColor clearColor];
+        cell.contentView.backgroundColor = [UIColor clearColor];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        UIButton *gameBtn = [self primaryActionButtonWithConfig:[UIButtonConfiguration filledButtonConfiguration]
+                                                          title:@"Выбрать игру"
+                                                       subtitle:@"Найти ПК с установленной игрой"
+                                                     symbolName:@"gamecontroller.fill"
+                                                         action:@selector(pickGameTapped)];
+        UIButton *pcBtn = [self primaryActionButtonWithConfig:[UIButtonConfiguration tintedButtonConfiguration]
+                                                        title:@"Выбрать компьютер"
+                                                     subtitle:@"Найти ПК с нужными характеристиками"
+                                                   symbolName:@"desktopcomputer"
+                                                       action:@selector(pickPcTapped)];
+
+        UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[gameBtn, pcBtn]];
+        stack.translatesAutoresizingMaskIntoConstraints = NO;
+        stack.axis = UILayoutConstraintAxisVertical;
+        stack.spacing = 10;
+        stack.distribution = UIStackViewDistributionFill;
+        [cell.contentView addSubview:stack];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [stack.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor],
+            [stack.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor],
+            [stack.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor],
+            [stack.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor],
+        ]];
+    }
     return cell;
-}
-
-+ (NSString *)dotFor:(FHPc *)pc {
-    if (pc.bookable) return @"🟢";
-    if (pc.busy) return @"🔴";
-    return @"⚪️";
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)ip {
     FHClient *c = [FHClient shared];
+    if (ip.section == FHSectionActions) {
+        return [self actionsCellForTableView:tableView];
+    }
+
     if (ip.section == FHSectionAccount) {
-        UITableViewCell *cell = [self cellWithId:@"acc" style:UITableViewCellStyleValue1];
-        NSInteger lastRow = [self tableView:tableView numberOfRowsInSection:FHSectionAccount] - 1;
-        if (ip.row == lastRow) {
-            cell.textLabel.text = @"Журнал диагностики";
-            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            return cell;
-        }
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"acc"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"acc"];
+        cell.accessoryView = nil;
+        cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+
+        UIListContentConfiguration *cfg = [UIListContentConfiguration valueCellConfiguration];
         if (!c.hasStoredAuth) {
-            if (ip.row == 0) cell.textLabel.text = @"Войти в FogHub";
-            else if (ip.row == 1) cell.textLabel.text = @"Регистрация";
-            else cell.textLabel.text = @"Восстановить пароль";
-            cell.textLabel.textColor = self.view.tintColor;
-            return cell;
-        }
-        if (self.needsManual2FA) {
-            cell.textLabel.text = @"Подтвердить код 2FA";
-            cell.textLabel.textColor = self.view.tintColor;
-            cell.detailTextLabel.text = @"Telegram/VK";
-            return cell;
-        }
-        if (ip.row == 0) {
-            cell.textLabel.text = @"Баланс";
-            cell.detailTextLabel.text = c.lastBalance ? [NSString stringWithFormat:@"%@ ₽", c.lastBalance] : @"…";
-            return cell;
-        }
-        cell.textLabel.text = @"Профиль и настройки";
-        FHUser *u = c.currentUser;
-        if (u.login.length) {
-            cell.detailTextLabel.text = u.regionName.length ? [NSString stringWithFormat:@"%@ · %@", u.login, u.regionName] : u.login;
-        } else {
-            cell.detailTextLabel.text = @"…";
-        }
-        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-        return cell;
-    }
-    if (ip.section == FHSectionLogout) {
-        UITableViewCell *cell = [self cellWithId:@"acc" style:UITableViewCellStyleValue1];
-        cell.textLabel.text = @"Выйти и удалить пароль и токен";
-        cell.textLabel.textColor = [UIColor systemRedColor];
-        return cell;
-    }
-    if (ip.section == FHSectionSession) {
-        NSInteger activeCount = (NSInteger)self.activeSessions.count;
-        NSInteger unrevCount = (NSInteger)self.unreviewedSessions.count;
-        BOOL hasErr = self.sessionsError.length > 0;
-        NSInteger errIndex = activeCount + unrevCount;
-
-        if (ip.row < activeCount) {
-            UITableViewCell *cell = [self cellWithId:@"ses" style:UITableViewCellStyleSubtitle];
-            FHSession *s = self.activeSessions[ip.row];
-            NSString *pc = FHSessionPcLabel(s);
-            cell.textLabel.text = s.gameName.length
-                ? [NSString stringWithFormat:@"▶️ %@ · %@", pc, s.gameName]
-                : [NSString stringWithFormat:@"▶️ %@", pc];
-            cell.textLabel.numberOfLines = 2;
-            NSMutableArray<NSString *> *bits = [NSMutableArray array];
-            [bits addObject:(s.statusText.length ? s.statusText : @"Активна")];
-            if (s.dateStart.length) [bits addObject:[NSString stringWithFormat:@"с %@", s.dateStart]];
-            NSString *income = FHSessionIncomeText(s);
-            if (income.length) [bits addObject:income];
-            cell.detailTextLabel.text = [bits componentsJoinedByString:@" · "];
-            cell.detailTextLabel.numberOfLines = 2;
+            if (ip.row == 0) {
+                cfg.text = @"Войти в FogHub";
+                cfg.image = [UIImage systemImageNamed:@"person.crop.circle.badge.checkmark"];
+            } else if (ip.row == 1) {
+                cfg.text = @"Регистрация";
+                cfg.image = [UIImage systemImageNamed:@"person.badge.plus"];
+            } else {
+                cfg.text = @"Восстановить пароль";
+                cfg.image = [UIImage systemImageNamed:@"key"];
+            }
+            cfg.textProperties.color = self.view.tintColor;
+            cfg.imageProperties.tintColor = self.view.tintColor;
             cell.accessoryType = UITableViewCellAccessoryNone;
-            UIButtonConfiguration *bcfg = [UIButtonConfiguration filledButtonConfiguration];
-            bcfg.baseBackgroundColor = [UIColor systemRedColor];
-            bcfg.title = @"Завершить";
-            bcfg.buttonSize = UIButtonConfigurationSizeSmall;
-            UIButton *btn = [UIButton buttonWithConfiguration:bcfg primaryAction:nil];
-            [btn sizeToFit];
-            btn.tag = ip.row;
-            [btn addTarget:self action:@selector(closeSessionAccessoryTapped:) forControlEvents:UIControlEventTouchUpInside];
-            cell.accessoryView = btn;
-            return cell;
-        }
-        if (ip.row < errIndex) {
-            UITableViewCell *cell = [self cellWithId:@"ses" style:UITableViewCellStyleSubtitle];
-            FHSession *s = self.unreviewedSessions[ip.row - activeCount];
-            NSString *pc = FHSessionPcLabel(s);
-            cell.textLabel.text = [NSString stringWithFormat:@"⭐️ Оценить: %@", pc];
-            cell.textLabel.numberOfLines = 2;
-            NSMutableArray<NSString *> *bits = [NSMutableArray array];
-            if (s.gameName.length) [bits addObject:s.gameName];
-            if (s.dateStart.length) [bits addObject:s.dateStart];
-            NSString *income = FHSessionIncomeText(s);
-            if (income.length) [bits addObject:income];
-            if (bits.count == 0) [bits addObject:[NSString stringWithFormat:@"Сессия #%ld", (long)s.sessionId]];
-            cell.detailTextLabel.text = [bits componentsJoinedByString:@" · "];
-            cell.detailTextLabel.numberOfLines = 2;
+        } else if (self.needsManual2FA) {
+            cfg.text = @"Подтвердить код 2FA";
+            cfg.secondaryText = @"Telegram/VK";
+            cfg.image = [UIImage systemImageNamed:@"lock.shield"];
+            cfg.textProperties.color = self.view.tintColor;
+            cfg.imageProperties.tintColor = self.view.tintColor;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
-            return cell;
+        } else if (ip.row == 0) {
+            FHUser *u = c.currentUser;
+            cfg.text = u.login.length ? u.login : @"Профиль";
+            cfg.secondaryText = u.regionName.length ? u.regionName : nil;
+            cfg.image = [UIImage systemImageNamed:@"person.crop.circle"];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        } else {
+            cfg.text = @"Баланс";
+            cfg.secondaryText = c.lastBalance ? [NSString stringWithFormat:@"%@ ₽", c.lastBalance] : @"…";
+            cfg.image = [UIImage systemImageNamed:@"rublesign.circle"];
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         }
-        if (hasErr && ip.row == errIndex) {
-            UITableViewCell *cell = [self cellWithId:@"ses" style:UITableViewCellStyleSubtitle];
-            cell.textLabel.text = @"Не удалось обновить сессии";
-            cell.textLabel.textColor = [UIColor systemRedColor];
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%@ · Нажмите, чтобы повторить", self.sessionsError];
-            cell.detailTextLabel.numberOfLines = 2;
-            return cell;
-        }
-        UITableViewCell *cell = [self cellWithId:@"sesAll" style:UITableViewCellStyleDefault];
-        cell.textLabel.text = self.sessionsTotalCount >= 0
-            ? [NSString stringWithFormat:@"История сессий (%ld)…", (long)self.sessionsTotalCount]
-            : @"Все сессии…";
-        cell.textLabel.textColor = self.view.tintColor;
-        cell.imageView.image = [UIImage systemImageNamed:@"clock.arrow.circlepath"];
+        cell.contentConfiguration = cfg;
+        return cell;
+    }
+
+    if (ip.section == FHSectionLogout) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"logout"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"logout"];
+        UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
+        cfg.text = @"Выйти из аккаунта";
+        cfg.textProperties.color = [UIColor systemRedColor];
+        cfg.image = [UIImage systemImageNamed:@"rectangle.portrait.and.arrow.right"];
+        cfg.imageProperties.tintColor = [UIColor systemRedColor];
+        cell.contentConfiguration = cfg;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.accessoryView = nil;
+        return cell;
+    }
+
+    NSInteger activeCount = (NSInteger)self.activeSessions.count;
+    NSInteger unrevCount = (NSInteger)self.unreviewedSessions.count;
+    BOOL hasErr = self.sessionsError.length > 0;
+    NSInteger errIndex = activeCount + unrevCount;
+    NSInteger bookingsIndex = errIndex + (hasErr ? 1 : 0);
+
+    if (ip.row < activeCount) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"sesActive"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"sesActive"];
+        FHSession *s = self.activeSessions[ip.row];
+        NSString *pc = FHSessionPcLabel(s);
+        UIListContentConfiguration *cfg = [UIListContentConfiguration subtitleCellConfiguration];
+        cfg.image = [UIImage systemImageNamed:@"play.circle.fill"];
+        cfg.imageProperties.tintColor = [UIColor systemGreenColor];
+        cfg.text = s.gameName.length ? [NSString stringWithFormat:@"%@ · %@", pc, s.gameName] : pc;
+        cfg.textProperties.numberOfLines = 2;
+
+        NSMutableArray<NSString *> *bits = [NSMutableArray array];
+        [bits addObject:(s.statusText.length ? s.statusText : @"Активна")];
+        if (s.dateStart.length) [bits addObject:[NSString stringWithFormat:@"с %@", s.dateStart]];
+        NSString *income = FHSessionIncomeText(s);
+        if (income.length) [bits addObject:income];
+        cfg.secondaryText = [bits componentsJoinedByString:@" · "];
+        cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+        cfg.secondaryTextProperties.numberOfLines = 2;
+        cell.contentConfiguration = cfg;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+
+        UIButtonConfiguration *bcfg = [UIButtonConfiguration filledButtonConfiguration];
+        bcfg.baseBackgroundColor = [UIColor systemRedColor];
+        bcfg.title = @"Завершить";
+        bcfg.buttonSize = UIButtonConfigurationSizeSmall;
+        UIButton *btn = [UIButton buttonWithConfiguration:bcfg primaryAction:nil];
+        [btn sizeToFit];
+        btn.tag = ip.row;
+        [btn addTarget:self action:@selector(closeSessionAccessoryTapped:) forControlEvents:UIControlEventTouchUpInside];
+        cell.accessoryView = btn;
+        return cell;
+    }
+
+    if (ip.row < errIndex) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"sesReview"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"sesReview"];
+        FHSession *s = self.unreviewedSessions[ip.row - activeCount];
+        NSString *pc = FHSessionPcLabel(s);
+        UIListContentConfiguration *cfg = [UIListContentConfiguration subtitleCellConfiguration];
+        cfg.image = [UIImage systemImageNamed:@"star.fill"];
+        cfg.imageProperties.tintColor = [UIColor systemOrangeColor];
+        cfg.text = [NSString stringWithFormat:@"Оценить: %@", pc];
+        cfg.textProperties.numberOfLines = 2;
+
+        NSMutableArray<NSString *> *bits = [NSMutableArray array];
+        if (s.gameName.length) [bits addObject:s.gameName];
+        if (s.dateStart.length) [bits addObject:s.dateStart];
+        NSString *income = FHSessionIncomeText(s);
+        if (income.length) [bits addObject:income];
+        if (bits.count == 0) [bits addObject:[NSString stringWithFormat:@"Сессия #%ld", (long)s.sessionId]];
+        cfg.secondaryText = [bits componentsJoinedByString:@" · "];
+        cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+        cfg.secondaryTextProperties.numberOfLines = 2;
+        cell.contentConfiguration = cfg;
+        cell.accessoryView = nil;
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
         return cell;
     }
-    if ((NSUInteger)ip.row >= self.pcs.count) {
-        UITableViewCell *cell = [self cellWithId:@"more" style:UITableViewCellStyleDefault];
-        cell.textLabel.text = self.loading ? @"Загрузка…" : @"Показать ещё";
-        cell.textLabel.textColor = self.view.tintColor;
+
+    if (hasErr && ip.row == errIndex) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"sesErr"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"sesErr"];
+        UIListContentConfiguration *cfg = [UIListContentConfiguration subtitleCellConfiguration];
+        cfg.text = @"Не удалось обновить сессии";
+        cfg.textProperties.color = [UIColor systemRedColor];
+        cfg.secondaryText = [NSString stringWithFormat:@"%@ · Нажмите, чтобы повторить", self.sessionsError];
+        cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+        cfg.secondaryTextProperties.numberOfLines = 2;
+        cell.contentConfiguration = cfg;
+        cell.accessoryView = nil;
+        cell.accessoryType = UITableViewCellAccessoryNone;
         return cell;
     }
-    FHPc *pc = self.pcs[ip.row];
-    UITableViewCell *cell = [self cellWithId:@"pc" style:UITableViewCellStyleSubtitle];
-    [self configurePcCell:cell pc:pc];
-    return cell;
-}
 
-- (void)configurePcCell:(UITableViewCell *)cell pc:(FHPc *)pc {
-    NSString *price = pc.priceKopecks > 0 ? [NSString stringWithFormat:@" · %@", [pc formattedPricePerHour]] : @"";
-    NSString *rating = pc.ratingTotal > 0 ? [NSString stringWithFormat:@" · ★ %.1f", pc.ratingTotal] : @"";
-    cell.textLabel.text = [NSString stringWithFormat:@"%@ %@%@%@", [FHViewController dotFor:pc], pc.name, price, rating];
-
-    NSMutableArray *bits = [NSMutableArray array];
-    [bits addObject:pc.bookable ? @"свободен" : (pc.status.length ? pc.status.lowercaseString : @"?")];
-    if (pc.specs.length) [bits addObject:pc.specs];
-    if (pc.city.length) [bits addObject:pc.city];
-    if (pc.gameCount > 0) [bits addObject:[NSString stringWithFormat:@"%ld игр", (long)pc.gameCount]];
-    if (pc.dlss5) [bits addObject:@"DLSS"];
-
-    FHPingService *ps = [FHPingService shared];
-    NSString *ping = [FHPingService shortText:[ps resultForPc:pc.pcId] measuring:[ps isMeasuring:pc.pcId]];
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@\n%@", [bits componentsJoinedByString:@" · "], ping];
-    cell.detailTextLabel.numberOfLines = 3;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"sesNav"]
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"sesNav"];
+    UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
+    if (ip.row == bookingsIndex) {
+        cfg.text = @"Мои брони…";
+        cfg.image = [UIImage systemImageNamed:@"calendar.badge.clock"];
+    } else {
+        cfg.text = self.sessionsTotalCount >= 0
+            ? [NSString stringWithFormat:@"История сессий (%ld)…", (long)self.sessionsTotalCount]
+            : @"История сессий…";
+        cfg.image = [UIImage systemImageNamed:@"clock.arrow.circlepath"];
+    }
+    cfg.textProperties.color = self.view.tintColor;
+    cfg.imageProperties.tintColor = self.view.tintColor;
+    cell.contentConfiguration = cfg;
+    cell.accessoryView = nil;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tableView deselectRowAtIndexPath:ip animated:YES];
+    if (ip.section == FHSectionActions) return;
+
     __weak FHViewController *weakSelf = self;
     FHClient *c = [FHClient shared];
     if (ip.section == FHSectionAccount) {
-        NSInteger lastRow = [self tableView:tableView numberOfRowsInSection:FHSectionAccount] - 1;
-        if (ip.row == lastRow) {
-            [FHLogViewController presentFrom:self];
-        } else if (!c.hasStoredAuth) {
+        if (!c.hasStoredAuth) {
             if (ip.row == 0) {
                 [FHActions presentLoginFrom:self completion:^(BOOL ok) { if (ok) [weakSelf reloadAll]; }];
             } else if (ip.row == 1) {
@@ -752,20 +574,25 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
                 if (ok) [weakSelf reloadAll];
             }];
         } else if (ip.row == 0) {
-            [self reloadAccount];
-        } else {
             FHProfileViewController *prof = [FHProfileViewController new];
-            prof.onUpdate = ^{ [weakSelf reloadAll]; };
+            prof.onUpdate = ^{ [weakSelf reloadAccount]; };
             [self.navigationController pushViewController:prof animated:YES];
+        } else {
+            FHBalanceViewController *bal = [FHBalanceViewController new];
+            bal.onBalanceChange = ^{ [weakSelf reloadAccount]; };
+            [self.navigationController pushViewController:bal animated:YES];
         }
         return;
     }
+
     if (ip.section == FHSectionLogout) {
-        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Выйти из аккаунта?" message:nil
+        UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Выйти из аккаунта?"
+                                                                   message:nil
                                                             preferredStyle:UIAlertControllerStyleAlert];
         [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
         [a addAction:[UIAlertAction actionWithTitle:@"Выйти" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
-            FHViewController *s = weakSelf; if (!s) return;
+            FHViewController *s = weakSelf;
+            if (!s) return;
             s.accountRequestToken++;
             [[FHClient shared] logout];
             s.activeSessions = @[];
@@ -773,21 +600,19 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
             s.sessionsTotalCount = -1;
             s.sessionsError = nil;
             s.needsManual2FA = NO;
-            if (s.currentMode == FHListModeFavorites) {
-                [s.pcs removeAllObjects];
-                s.totalCount = 0;
-                s.hasMore = NO;
-            }
+            [s updateRightBarButtons];
             [s.tableView reloadData];
         }]];
         [self presentViewController:a animated:YES completion:nil];
         return;
     }
+
     if (ip.section == FHSectionSession) {
         NSInteger activeCount = (NSInteger)self.activeSessions.count;
         NSInteger unrevCount = (NSInteger)self.unreviewedSessions.count;
         BOOL hasErr = self.sessionsError.length > 0;
         NSInteger errIndex = activeCount + unrevCount;
+        NSInteger bookingsIndex = errIndex + (hasErr ? 1 : 0);
 
         if (ip.row < activeCount) {
             FHSession *s = self.activeSessions[ip.row];
@@ -828,24 +653,16 @@ typedef NS_ENUM(NSInteger, FHSection) { FHSectionAccount = 0, FHSectionSession, 
             }];
         } else if (hasErr && ip.row == errIndex) {
             [self reloadAccount];
+        } else if (ip.row == bookingsIndex) {
+            FHMyBookingsViewController *bookingsVC = [FHMyBookingsViewController new];
+            bookingsVC.onChange = ^{ [weakSelf reloadAccount]; };
+            [self.navigationController pushViewController:bookingsVC animated:YES];
         } else {
             FHSessionsViewController *listVC = [FHSessionsViewController new];
             listVC.onChange = ^{ [weakSelf reloadAccount]; };
             [self.navigationController pushViewController:listVC animated:YES];
         }
-        return;
     }
-    if ((NSUInteger)ip.row >= self.pcs.count) {
-        [self reloadPcsReset:NO];
-        [tableView reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
-        return;
-    }
-    FHPcViewController *detail = [[FHPcViewController alloc] initWithPc:self.pcs[ip.row]];
-    detail.onChange = ^{
-        [weakSelf reloadAccount];
-        if (weakSelf.currentMode == FHListModeFavorites) [weakSelf reloadPcsReset:YES];
-    };
-    [self.navigationController pushViewController:detail animated:YES];
 }
 
 @end

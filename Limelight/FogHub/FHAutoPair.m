@@ -2,7 +2,7 @@
 //  FHAutoPair.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHAutoPair.h"
@@ -19,9 +19,9 @@
 #import "FHDiagLog.h"
 #import "FHLogViewController.h"
 
-static const NSTimeInterval kPostDelayAfterPairRequest = 1.5;   // Даём запросу getservercert дойти до Sunshine перед бронью
-static const NSTimeInterval kPairWatchdog = 60;                 // Таймаут ожидания сопряжения после брони
-static const NSTimeInterval kResumeWatchdog = 90;               // Таймаут при «Продолжить» (сервер обещает ~30 с до доступности ПК)
+static const NSTimeInterval kPostDelayAfterPairRequest = 1.5;   // Пауза, чтобы getservercert успел дойти до Sunshine до отправки брони.
+static const NSTimeInterval kPairWatchdog = 60;
+static const NSTimeInterval kResumeWatchdog = 90;               // Сервер готовит ПК около 30 с, ждём с запасом.
 static const NSTimeInterval kResumePollInterval = 3;
 
 @implementation FHMoonlightBridge
@@ -33,13 +33,11 @@ static const NSTimeInterval kResumePollInterval = 3;
 - (BOOL)ready { return self.discover != nil && self.clientCert != nil; }
 @end
 
-#pragma mark - Экран прогресса
-
 @interface FHPairProgressViewController : UIViewController
 @property (nonatomic, strong) UILabel *titleLabel, *stepsLabel, *messageLabel, *pinLabel;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, strong) UIStackView *buttonStack;
-@property (nonatomic, strong) id keepAlive;   // Удерживает FHAutoPair на время показа экрана
+@property (nonatomic, strong) id keepAlive;   // Удерживает FHAutoPair в памяти, пока открыт экран.
 @property (nonatomic, strong) NSMutableArray<void (^)(void)> *buttonActions;
 @end
 
@@ -86,11 +84,11 @@ static const NSTimeInterval kResumePollInterval = 3;
         [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:24],
         [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-24],
     ]];
-    self.modalInPresentation = YES;   // Не даём смахнуть экран, пока может идти списание
+    self.modalInPresentation = YES;   // Запрещаем смахивать экран, пока может идти списание.
     self.navigationController.modalInPresentation = YES;
 }
 
-- (void)showButtons:(NSArray<NSArray *> *)specs {   // Элементы вида @[заголовок, @(стиль), обработчик]
+- (void)showButtons:(NSArray<NSArray *> *)specs {   // Формат элемента: @[заголовок, @(стиль), обработчик].
     if (!self.buttonStack) return;
     for (UIView *v in self.buttonStack.arrangedSubviews) { [self.buttonStack removeArrangedSubview:v]; [v removeFromSuperview]; }
     [self.buttonActions removeAllObjects];
@@ -122,8 +120,6 @@ static const NSTimeInterval kResumePollInterval = 3;
 }
 
 @end
-
-#pragma mark - Управление сценарием
 
 @interface FHAutoPair () <PairCallback>
 @property (nonatomic) NSInteger pcId;
@@ -179,7 +175,7 @@ static const NSTimeInterval kResumePollInterval = 3;
                                                                      message:@"Читаю параметры запуска…"
                                                               preferredStyle:UIAlertControllerStyleAlert];
     [vc presentViewController:loading animated:YES completion:^{
-        // Читаем только GET /gamer/pc/play (баланс не списывается, сессия не создаётся).
+        // Только GET /gamer/pc/play: баланс не списывается, сессия не создаётся.
         [[FHClient shared] fetchPlayInfoForPc:pcId gameId:gameId resume:YES completion:^(FHPlayInfo *info, NSError *err) {
             [loading dismissViewControllerAnimated:YES completion:^{
                 if (err || !info) {
@@ -251,11 +247,9 @@ static const NSTimeInterval kResumePollInterval = 3;
     }
 }
 
-#pragma mark - Интерфейс
-
 - (void)step:(NSString *)line {
     [self.log addObject:line];
-    [[FHDiagLog shared] add:@"pair" text:[NSString stringWithFormat:@"ПК %ld: %@", (long)self.pcId, line]];   // PIN скрывается внутри FHDiagLog
+    [[FHDiagLog shared] add:@"pair" text:[NSString stringWithFormat:@"ПК %ld: %@", (long)self.pcId, line]];   // PIN маскируется внутри FHDiagLog.
     [self render];
 }
 
@@ -361,8 +355,6 @@ static const NSTimeInterval kResumePollInterval = 3;
     if (self.completion) self.completion(booked);
 }
 
-#pragma mark - Действия автомата
-
 - (void)perform:(FHFlowAction)action {
     [self render];
     __weak FHAutoPair *weakSelf = self;
@@ -439,7 +431,7 @@ static const NSTimeInterval kResumePollInterval = 3;
 
         case FHFlowActionStartPairing: {
             [self step:@"• Запускаю сопряжение Moonlight…"];
-            // Опрос хостов во время сопряжения ломает процесс, поэтому сначала останавливаем discovery (блокирующе).
+            // Фоновый опрос хостов ломает сопряжение, поэтому сначала останавливаем его.
             void (^pause)(void) = [FHMoonlightBridge shared].pauseDiscovery;
             self.discoveryPaused = (pause != nil);
             HttpManager *hMan = [[HttpManager alloc] initWithHost:self.host];
@@ -510,8 +502,6 @@ static const NSTimeInterval kResumePollInterval = 3;
     }
 }
 
-#pragma mark - Подготовка адреса и отправка POST /gamer/pc/play
-
 + (nullable NSString *)normalizedPlainAddress:(nullable NSString *)raw {
     NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
     if (trimmed.length == 0) return nil;
@@ -550,7 +540,7 @@ static const NSTimeInterval kResumePollInterval = 3;
         [self perform:[self.flow playInfoReadyWithAddress:addr error:addrErr.localizedDescription]];
         return;
     }
-    // Режим «Продолжить» (resume=true): проверяем, сопряжён ли этот ПК на текущем устройстве.
+    // Для resume=true без PIN устройство уже должно быть сопряжено с этим ПК.
     if (!addr.length) {
         [self perform:[self.flow resumeOffered:nil pairedHere:NO]];
         return;
@@ -590,7 +580,7 @@ static const NSTimeInterval kResumePollInterval = 3;
                    completion:^(FHPlaySuccess *ps, NSInteger httpStatus, NSError *err) {
         FHAutoPair *s = weakSelf; if (!s) return;
         if (ps) {
-            // Запрашиваем GET /gamer/pc/play-success?id= для актуального объекта Session.
+            // Дочитываем актуальный объект Session после ответа POST.
             [[FHClient shared] fetchPlaySuccessForPc:s.pcId withResume:useResume completion:^(FHPlaySuccess *confirmed, NSInteger st, NSError *e2) {
                 FHAutoPair *s2 = weakSelf; if (!s2) return;
                 FHPlaySuccess *finalPs = confirmed ?: ps;
@@ -623,7 +613,7 @@ static const NSTimeInterval kResumePollInterval = 3;
             return;
         }
 
-        // При сетевом сбое или 5xx проверяем статус сессии через GET /gamer/pc/play-success (и /gamer/session).
+        // При сбое сети или 5xx проверяем статус сессии через GET, повторный POST запрещён.
         NSString *errDesc = err.localizedDescription ?: [NSString stringWithFormat:@"HTTP %ld", (long)httpStatus];
         [s step:[NSString stringWithFormat:@"• Ответ неясен (%@). Проверяю статус сессии…", errDesc]];
         [[FHClient shared] checkSessionForPc:s.pcId attempts:3 interval:2.5 completion:^(FHSessionCheck check, FHSession *session, NSString *note) {
@@ -644,7 +634,6 @@ static const NSTimeInterval kResumePollInterval = 3;
     }];
 }
 
-/// Для сценария «Продолжить» (ПК уже сопряжён) опрашиваем HTTPS serverinfo, пока ПК снова не ответит со статусом сопряжения.
 - (void)pollHostReady:(NSUInteger)token {
     __weak FHAutoPair *weakSelf = self;
     TemporaryHost *host = self.host;
@@ -807,10 +796,8 @@ static const NSTimeInterval kResumePollInterval = 3;
     self.discoveryPaused = NO;
 }
 
-#pragma mark - PairCallback (вызывается из потока PairManager)
-
 - (void)startPairing:(NSString *)PIN {
-    [FHDiagLog addSecret:PIN];   // Регистрируем секрет до первой записи в журнал
+    [FHDiagLog addSecret:PIN];   // Регистрируем PIN как секрет до первой записи в журнал.
     dispatch_async(dispatch_get_main_queue(), ^{
         [self step:[NSString stringWithFormat:@"• PIN сгенерирован: %@", PIN]];
         [self perform:[self.flow pinGenerated:PIN]];

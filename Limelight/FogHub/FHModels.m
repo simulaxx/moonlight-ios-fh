@@ -2,7 +2,7 @@
 //  FHModels.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHModels.h"
@@ -258,6 +258,22 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
 }
 @end
 
+@implementation FHPcBookingInfo
+
++ (instancetype)fromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    FHPcBookingInfo *info = [FHPcBookingInfo new];
+    info.enabled = FHBool(dict, @"enabled");
+    info.canBook = FHBool(dict, @"can_book");
+    info.maxLength = FHInt(dict, @"max_length");
+    info.days = FHInt(dict, @"days");
+    info.penalty = FHInt(dict, @"penalty");
+    info.delay = FHInt(dict, @"delay");
+    return info;
+}
+
+@end
+
 @implementation FHPc {
     NSString *_customSpecs;
     NSString *_customCity;
@@ -309,6 +325,12 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
 
 - (BOOL)bookable {
     return self.online && !self.busy;
+}
+
+- (BOOL)canScheduleBooking {
+    if (!self.booking || !self.booking.enabled || !self.booking.canBook) return NO;
+    if (self.hasViewDetails && !self.canBook) return NO;
+    return YES;
 }
 
 - (NSString *)specs {
@@ -367,6 +389,7 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     pc.region = FHNumberInt(dict, @"region");
     pc.regionName = FHStr(dict, @"region_name");
     pc.dateUpdate = FHStr(dict, @"date_update");
+    pc.booking = [FHPcBookingInfo fromDictionary:FHNonNull(dict, @"booking")];
     id rawGames = FHNonNull(dict, @"games");
     if ([rawGames isKindOfClass:[NSArray class]]) {
         NSMutableArray<FHGame *> *games = [NSMutableArray arrayWithCapacity:[(NSArray *)rawGames count]];
@@ -384,6 +407,12 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     self.hasViewDetails = YES;
     self.viewLoadedWithAuth = withAuth;
     self.canPlay = FHBool(dict, @"can_play");
+    NSDictionary *pcDict = FHNonNull(dict, @"pc");
+    if ([pcDict isKindOfClass:[NSDictionary class]] && FHNonNull(pcDict, @"booking") != nil) {
+        self.booking = [FHPcBookingInfo fromDictionary:pcDict[@"booking"]];
+    }
+    if (FHNonNull(dict, @"can_book") != nil) self.canBook = FHBool(dict, @"can_book");
+    else if (self.booking) self.canBook = self.booking.canBook;
     self.isFavorite = FHBool(dict, @"is_favorite");
     self.favoriteComment = FHStr(dict, @"favorite_comment");
     self.hourback = FHInt(dict, @"hourback");
@@ -536,6 +565,150 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     r.isFavorite = FHBool(dict, @"is_favorite");
     r.comment = FHStr(dict, @"comment");
     return r;
+}
+
+@end
+
+static NSDate * _Nullable FHParseServerDate(NSString * _Nullable raw) {
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return nil;
+    static NSDateFormatter *dmyHms, *ymdHms, *dmyHm;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSTimeZone *msk = [NSTimeZone timeZoneWithName:@"Europe/Moscow"] ?: [NSTimeZone timeZoneForSecondsFromGMT:3 * 3600];
+        NSLocale *posix = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        NSCalendar *greg = [NSCalendar calendarWithIdentifier:NSCalendarIdentifierGregorian];
+
+        dmyHms = [NSDateFormatter new];
+        dmyHms.locale = posix; dmyHms.calendar = greg; dmyHms.timeZone = msk;
+        dmyHms.dateFormat = @"dd.MM.yyyy HH:mm:ss";
+
+        ymdHms = [NSDateFormatter new];
+        ymdHms.locale = posix; ymdHms.calendar = greg; ymdHms.timeZone = msk;
+        ymdHms.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+
+        dmyHm = [NSDateFormatter new];
+        dmyHm.locale = posix; dmyHm.calendar = greg; dmyHm.timeZone = msk;
+        dmyHm.dateFormat = @"dd.MM.yyyy HH:mm";
+    });
+    @synchronized (dmyHms) {
+        return [dmyHms dateFromString:trimmed] ?: [ymdHms dateFromString:trimmed] ?: [dmyHm dateFromString:trimmed];
+    }
+}
+
+@implementation FHPcBooking
+
++ (instancetype)fromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    FHPcBooking *b = [FHPcBooking new];
+    b.bookingId = FHInt(dict, @"id");
+    b.pcId = FHInt(dict, @"pc_id");
+    b.dateStart = FHStr(dict, @"date_start") ?: @"";
+    b.dateEnd = FHStr(dict, @"date_end");
+    b.length = FHInt(dict, @"length");
+    b.status = FHInt(dict, @"status");
+    b.statusText = FHStr(dict, @"status_text") ?: @"";
+    b.penalty = FHInt(dict, @"penalty");
+    b.sessionId = FHNumberInt(dict, @"session_id");
+    b.isOwn = FHBool(dict, @"is_own");
+    return b;
+}
+
+- (NSDate *)parsedStartDate {
+    return FHParseServerDate(self.dateStart);
+}
+
+- (NSDate *)parsedEndDate {
+    NSDate *end = FHParseServerDate(self.dateEnd);
+    if (end) return end;
+    NSDate *start = [self parsedStartDate];
+    if (start && self.length > 0) {
+        return [start dateByAddingTimeInterval:(NSTimeInterval)self.length * 3600.0];
+    }
+    return nil;
+}
+
+@end
+
+@implementation FHPcBookingListPage
+- (instancetype)init {
+    if ((self = [super init])) {
+        _items = @[];
+        _totalCount = -1;
+    }
+    return self;
+}
+@end
+
+@implementation FHPlan
+
++ (instancetype)fromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    FHPlan *p = [FHPlan new];
+    p.planId = FHInt(dict, @"id");
+    p.name = FHStr(dict, @"name") ?: @"";
+    p.title = FHStr(dict, @"title") ?: @"";
+    p.priceRub = FHInt(dict, @"price");
+    p.bonusRub = FHInt(dict, @"bonus");
+    p.length = FHInt(dict, @"length");
+    return p;
+}
+
+@end
+
+@implementation FHOperation
+
++ (instancetype)fromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    FHOperation *op = [FHOperation new];
+    op.operationId = FHInt(dict, @"id");
+    op.dateIn = FHStr(dict, @"date_in") ?: @"";
+    op.type = FHInt(dict, @"type");
+    op.typeText = FHStr(dict, @"type_text") ?: @"";
+    op.valueKopecks = FHInt64(dict, @"value");
+    op.sessionId = FHNumberInt(dict, @"session_id");
+    op.sessionPriceKopecks = FHNumberInt64(dict, @"session_price");
+    op.operationDescription = FHStr(dict, @"description");
+    return op;
+}
+
+- (NSString *)formattedValue {
+    NSString *absText = [FHPc formatKopecks:llabs(self.valueKopecks)];
+    if (self.valueKopecks > 0) return [NSString stringWithFormat:@"+%@ ₽", absText];
+    if (self.valueKopecks < 0) return [NSString stringWithFormat:@"-%@ ₽", absText];
+    return [NSString stringWithFormat:@"%@ ₽", absText];
+}
+
+@end
+
+@implementation FHOperationListPage
+- (instancetype)init {
+    if ((self = [super init])) {
+        _items = @[];
+        _totalCount = -1;
+    }
+    return self;
+}
+@end
+
+@implementation FHPayResult
+
++ (instancetype)fromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    FHPayResult *res = [FHPayResult new];
+    res.result = FHStr(dict, @"result");
+    res.paymentId = FHInt(dict, @"payment_id");
+    res.provider = FHStr(dict, @"provider");
+    res.amountRub = FHInt(dict, @"amount");
+    res.confirmationURL = FHStr(dict, @"confirmation_url");
+    res.paymentURL = FHStr(dict, @"payment_url");
+    return res;
+}
+
+- (NSString *)checkoutURLString {
+    if (self.paymentURL.length > 0) return self.paymentURL;
+    if (self.confirmationURL.length > 0) return self.confirmationURL;
+    return nil;
 }
 
 @end

@@ -2,7 +2,7 @@
 //  FHParser.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHParser.h"
@@ -162,8 +162,6 @@ static BOOL FHScanHeaderInt(NSString * _Nullable s, NSInteger *outVal) {
     return out;
 }
 
-#pragma mark - Распознавание страниц и сообщения
-
 + (NSString *)pageTitle:(NSString *)page {
     if (page.length == 0) return nil;
     NSTextCheckingResult *m = First(RX(@"<title>(.*?)</title>"), page);
@@ -180,7 +178,7 @@ static BOOL FHScanHeaderInt(NSString * _Nullable s, NSInteger *outVal) {
         t = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
         if (t.length && ![out containsObject:t]) [out addObject:t];
     };
-    // Уведомления Yii (.alert), кроме баннера о cookie
+    // Уведомления Yii (.alert), исключая баннер о cookie.
     for (NSTextCheckingResult *m in [RX(@"<div[^>]*class=\"[^\"]*\\balert\\b[^\"]*\"[^>]*>(.*?)</div>") matchesInString:page options:0 range:NSMakeRange(0, page.length)]) {
         NSString *inner = G(page, m, 1);
         inner = [RX(@"<button.*?</button>") stringByReplacingMatchesInString:inner options:0 range:NSMakeRange(0, inner.length) withTemplate:@""];
@@ -201,8 +199,6 @@ static BOOL FHScanHeaderInt(NSString * _Nullable s, NSInteger *outVal) {
     }
     return out;
 }
-
-#pragma mark - Разбор ответов API
 
 + (NSString *)headerValue:(NSString *)name inHeaders:(NSDictionary *)headers {
     if (!headers) return nil;

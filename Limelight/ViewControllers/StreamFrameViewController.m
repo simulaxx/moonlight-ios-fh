@@ -8,6 +8,7 @@
 
 #import "StreamFrameViewController.h"
 #import "MainFrameViewController.h"
+#import "AppDelegate.h"
 #import "VideoDecoderRenderer.h"
 #import "StreamManager.h"
 #import "ControllerSupport.h"
@@ -77,8 +78,102 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
     BOOL _reconnecting;
     NSUInteger _reconnectAttempts;
     NSUInteger _reconnectGeneration;
+    BOOL _startedFromPortrait;
+    BOOL _landscapeLockApplied;
 #endif
 }
+
+#if !TARGET_OS_TV
+- (UIWindowScene *)activeWindowScene API_AVAILABLE(ios(13.0))
+{
+    if (self.view.window.windowScene != nil) {
+        return self.view.window.windowScene;
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]] && scene.activationState == UISceneActivationStateForegroundActive) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if ([scene isKindOfClass:[UIWindowScene class]]) {
+            return (UIWindowScene *)scene;
+        }
+    }
+    return nil;
+}
+
+- (BOOL)isCurrentInterfacePortrait
+{
+    if (@available(iOS 13.0, *)) {
+        UIWindowScene *scene = [self activeWindowScene];
+        if (scene != nil && scene.interfaceOrientation != UIInterfaceOrientationUnknown) {
+            return UIInterfaceOrientationIsPortrait(scene.interfaceOrientation);
+        }
+    }
+    CGRect bounds = self.view.window != nil ? self.view.window.bounds : [UIScreen mainScreen].bounds;
+    return bounds.size.height > bounds.size.width;
+}
+
+- (void)setStreamLandscapeLock:(BOOL)locked
+{
+    AppDelegate *appDelegate = (AppDelegate *)[UIApplication sharedApplication].delegate;
+    if (!locked) {
+        if (!appDelegate.lockLandscapeForStream && !_landscapeLockApplied) {
+            return;
+        }
+        appDelegate.lockLandscapeForStream = NO;
+        _landscapeLockApplied = NO;
+    } else {
+        if (!_landscapeLockApplied) {
+            // Запоминаем, был ли портрет до стрима, чтобы вернуть его после.
+            _startedFromPortrait = [self isCurrentInterfacePortrait];
+        }
+        appDelegate.lockLandscapeForStream = YES;
+        _landscapeLockApplied = YES;
+    }
+
+    if (@available(iOS 16.0, *)) {
+        [self setNeedsUpdateOfSupportedInterfaceOrientations];
+        [self.navigationController setNeedsUpdateOfSupportedInterfaceOrientations];
+        [self.revealViewController setNeedsUpdateOfSupportedInterfaceOrientations];
+
+        UIWindowScene *windowScene = [self activeWindowScene];
+        if (windowScene != nil) {
+            if (locked) {
+                if (UIInterfaceOrientationIsPortrait(windowScene.interfaceOrientation)) {
+                    UIWindowSceneGeometryPreferencesIOS *prefs = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskLandscape];
+                    [windowScene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError * _Nonnull error) {
+                        Log(LOG_W, @"Failed to lock stream landscape orientation: %@", error);
+                    }];
+                }
+            } else if (_startedFromPortrait && UIInterfaceOrientationIsLandscape(windowScene.interfaceOrientation)) {
+                UIWindowSceneGeometryPreferencesIOS *prefs = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:UIInterfaceOrientationMaskPortrait];
+                [windowScene requestGeometryUpdateWithPreferences:prefs errorHandler:^(NSError * _Nonnull error) {
+                    Log(LOG_W, @"Failed to restore portrait orientation: %@", error);
+                }];
+            }
+        }
+    } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        [UIViewController attemptRotationToDeviceOrientation];
+#pragma clang diagnostic pop
+        if (locked) {
+            if ([self isCurrentInterfacePortrait]) {
+                [[UIDevice currentDevice] setValue:@(UIInterfaceOrientationLandscapeRight) forKey:@"orientation"];
+            }
+        } else if (_startedFromPortrait && ![self isCurrentInterfacePortrait]) {
+            [[UIDevice currentDevice] setValue:@(UIInterfaceOrientationPortrait) forKey:@"orientation"];
+        }
+    }
+}
+
+- (void)viewWillAppear:(BOOL)animated
+{
+    [super viewWillAppear:animated];
+    [self setStreamLandscapeLock:YES];
+}
+#endif
 
 - (void)viewDidAppear:(BOOL)animated
 {
@@ -106,6 +201,10 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 {
     [super viewDidLoad];
     
+#if !TARGET_OS_TV
+    _startedFromPortrait = [self isCurrentInterfacePortrait];
+#endif
+    
     [self.navigationController setNavigationBarHidden:YES animated:YES];
     
     [UIApplication sharedApplication].idleTimerDisabled = YES;
@@ -118,7 +217,7 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
     [_stageLabel sizeToFit];
     _stageLabel.textAlignment = NSTextAlignmentCenter;
     _stageLabel.textColor = [UIColor whiteColor];
-    _stageLabel.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height / 2);
+    _stageLabel.center = CGPointMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2);
     
     _spinner = [[UIActivityIndicatorView alloc] init];
     [_spinner setUserInteractionEnabled:NO];
@@ -129,12 +228,16 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 #endif
     [_spinner sizeToFit];
     [_spinner startAnimating];
-    _spinner.center = CGPointMake(self.view.frame.size.width / 2, self.view.frame.size.height / 2 - _stageLabel.frame.size.height - _spinner.frame.size.height);
+    _spinner.center = CGPointMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2 - _stageLabel.frame.size.height - _spinner.frame.size.height);
     
     _controllerSupport = [[ControllerSupport alloc] initWithConfig:self.streamConfig delegate:self];
     _inactivityTimer = nil;
     
-    _streamView = [[StreamView alloc] initWithFrame:self.view.frame];
+    CGRect initialStreamFrame = self.view.bounds;
+#if !TARGET_OS_TV
+    initialStreamFrame = CGRectMake(0, 0, MAX(self.view.bounds.size.width, self.view.bounds.size.height), MIN(self.view.bounds.size.width, self.view.bounds.size.height));
+#endif
+    _streamView = [[StreamView alloc] initWithFrame:initialStreamFrame];
     [_streamView setupStreamView:_controllerSupport interactionDelegate:self config:self.streamConfig];
     
 #if TARGET_OS_TV
@@ -254,6 +357,32 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    CGRect bounds = self.view.bounds;
+    if (_scrollView != nil) {
+        _scrollView.frame = bounds;
+        if (fabs(_scrollView.zoomScale - 1.0) < 0.001) {
+            _streamView.frame = CGRectMake(0, 0, bounds.size.width, bounds.size.height);
+            _scrollView.contentSize = bounds.size;
+        }
+    } else {
+        _streamView.frame = bounds;
+    }
+    if (_stageLabel != nil) {
+        [_stageLabel sizeToFit];
+        _stageLabel.center = CGPointMake(bounds.size.width / 2.0, bounds.size.height / 2.0);
+    }
+    if (_spinner != nil) {
+        _spinner.center = CGPointMake(bounds.size.width / 2.0, bounds.size.height / 2.0 - _stageLabel.frame.size.height - _spinner.frame.size.height);
+    }
+    if (_tipLabel != nil) {
+        [_tipLabel sizeToFit];
+        _tipLabel.center = CGPointMake(bounds.size.width / 2.0, bounds.size.height * 0.9);
+    }
+    if (_overlayView != nil && !_overlayView.hidden && _overlayView.text.length > 0) {
+        [_overlayView setBounds:CGRectMake(0, _overlayView.frame.origin.y, bounds.size.width, _overlayView.frame.size.height)];
+        [_overlayView sizeToFit];
+        [_overlayView setCenter:CGPointMake(bounds.size.width / 2.0, _overlayView.frame.size.height / 2.0)];
+    }
     [self layoutLowBalanceWarningView];
 }
 
@@ -332,6 +461,7 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 #if !TARGET_OS_TV
         [self cancelPathMonitoringAndReconnect];
         [self stopBalanceMonitorAndDismissWarning];
+        [self setStreamLandscapeLock:NO];
 #endif
         [_controllerSupport cleanup];
         [UIApplication sharedApplication].idleTimerDisabled = NO;
@@ -427,6 +557,7 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 #if !TARGET_OS_TV
     [self cancelPathMonitoringAndReconnect];
     [self stopBalanceMonitorAndDismissWarning];
+    [self setStreamLandscapeLock:NO];
 #endif
     // Reset display mode back to default
     [self updatePreferredDisplayMode:NO];
@@ -1037,6 +1168,14 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 
 - (BOOL)shouldAutorotate {
     return YES;
+}
+
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskLandscape;
+}
+
+- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
+    return UIInterfaceOrientationLandscapeRight;
 }
 
 - (BOOL)prefersPointerLocked {

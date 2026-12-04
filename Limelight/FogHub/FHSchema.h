@@ -2,7 +2,7 @@
 //  FHSchema.h
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import <Foundation/Foundation.h>
@@ -36,6 +36,12 @@ typedef NS_ENUM(NSInteger, FHEndpoint) {
     FHEndpointCloseSession,
     FHEndpointSessionReview,
     FHEndpointSaveSessionReview,
+    FHEndpointPcBookings,
+    FHEndpointPcBook,
+    FHEndpointPcBookDelete,
+    FHEndpointPlans,
+    FHEndpointOperations,
+    FHEndpointPay,
 };
 
 @interface FHSchema : NSObject

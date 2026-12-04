@@ -2,6 +2,8 @@
 //  FHKeychain.m
 //  Moonlight (форк FogHub)
 //
+//  Лицензия GPLv3, как и у остального Moonlight.
+//
 
 #import "FHKeychain.h"
 #import <Security/Security.h>

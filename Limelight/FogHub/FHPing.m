@@ -2,7 +2,7 @@
 //  FHPing.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHPing.h"
@@ -103,7 +103,7 @@ static BOOL FHParseStrictPort(NSString *s, NSInteger *outPort) {
                 int err = 0; socklen_t len = sizeof(err);
                 if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &len) == 0 && err == 0) {
                     double dt = nowMs() - t0;
-                    // ECONNREFUSED тоже подтверждает сетевой путь, но засчитываем только успешное подключение
+                    // ECONNREFUSED тоже говорит о доступности маршрута, но успешным считаем только открытый порт.
                     result = (NSInteger)(dt + 0.5);
                 }
             }
@@ -125,7 +125,7 @@ static BOOL FHParseStrictPort(NSString *s, NSInteger *outPort) {
         NSInteger a = [self syncPing:host port:port timeout:timeout];
         NSInteger best = a;
         if (a >= 0) {
-            // Делаем вторую попытку для более точного RTT только после успешного отклика.
+            // Делаем второй замер после успешного отклика, чтобы точнее оценить задержку.
             NSInteger b = [self syncPing:host port:port timeout:timeout];
             if (b >= 0) best = MIN(a, b);
         }

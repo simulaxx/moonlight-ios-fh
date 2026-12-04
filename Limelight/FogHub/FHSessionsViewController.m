@@ -1,10 +1,7 @@
 //
 //  FHSessionsViewController.m
 //  Moonlight (форк FogHub)
-//
-//  История сессий (GET /gamer/session), детали сессии (GET /gamer/session/view)
-//  и форма отзыва (GET/POST /gamer/session/review).
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHSessionsViewController.h"
@@ -43,8 +40,6 @@ static NSString *FHRatingDescription(NSInteger rating) {
         default: return @"Выберите оценку от 1 до 5";
     }
 }
-
-#pragma mark - Список сессий (GET /gamer/session)
 
 @interface FHSessionsViewController ()
 @property (nonatomic, strong) UISegmentedControl *statusControl;
@@ -191,8 +186,6 @@ static NSString *FHRatingDescription(NSInteger rating) {
     }];
 }
 
-#pragma mark - UITableView
-
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return 1;
 }
@@ -307,8 +300,6 @@ static NSString *FHRatingDescription(NSInteger rating) {
 }
 
 @end
-
-#pragma mark - Детали сессии (GET /gamer/session/view)
 
 typedef NS_ENUM(NSInteger, FHSessionDetailSection) {
     FHSessionDetailSectionInfo = 0,
@@ -478,8 +469,6 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
     [self.tableView reloadData];
 }
 
-#pragma mark - UITableView
-
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return FHSessionDetailSectionCount;
 }
@@ -631,8 +620,6 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
 }
 
 @end
-
-#pragma mark - Отзыв о сессии (GET/POST /gamer/session/review)
 
 typedef NS_ENUM(NSInteger, FHReviewSection) {
     FHReviewSectionContext = 0,
@@ -956,8 +943,6 @@ typedef NS_ENUM(NSInteger, FHReviewSection) {
     }];
 }
 
-#pragma mark - UITextViewDelegate
-
 - (BOOL)textView:(UITextView *)textView shouldChangeTextInRange:(NSRange)range replacementText:(NSString *)text {
     if (self.submitting || self.finished) return NO;
     NSString *cur = textView.text ?: @"";
@@ -983,8 +968,6 @@ typedef NS_ENUM(NSInteger, FHReviewSection) {
     }
     [self updateFormState];
 }
-
-#pragma mark - UITableView
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return FHReviewSectionCount;

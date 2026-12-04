@@ -1,14 +1,7 @@
 //
 //  FHPcViewController.m
 //  Moonlight (форк FogHub)
-//
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
-//
-//  Карточка ПК: данные из GET /gamer/pc/view?id=&expand=games (рейтинг, ОЗУ, разрешение,
-//  виртуальный дисплей, микрофон, DLSS, бесплатная установка, мерчант, цена/цена insecure,
-//  hourback, избранное с комментарием, игры с launcher_type и обложки из PcGame.url_image /
-//  url_capsule_image) + страница /pc/preview (только для признака PS5 и адреса TCP-пинга),
-//  живой TCP-пинг, избранное (POST /gamer/pc/favorite), бронь и автосопряжение.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHPcViewController.h"
@@ -20,20 +13,139 @@
 #import "FHImageCache.h"
 #import "FHGamesViewController.h"
 #import "FHAutoPair.h"
+#import "FHBookingSlotViewController.h"
+#import "DataManager.h"
+#import "TemporarySettings.h"
 
-typedef NS_ENUM(NSInteger, FHPcSection) { FHPcSectionInfo = 0, FHPcSectionGames, FHPcSectionActions, FHPcSectionCount };
+static BOOL FHIsMoonlightStreamResolution16By9(void) {
+    TemporarySettings *settings = [[[DataManager alloc] init] getSettings];
+    NSInteger width = [settings.width integerValue];
+    NSInteger height = [settings.height integerValue];
+    if (width <= 0 || height <= 0) {
+        return YES;
+    }
+    double ratio = (double)width / (double)height;
+    return fabs(ratio - (16.0 / 9.0)) < 0.01;
+}
+
+typedef NS_ENUM(NSInteger, FHPcSection) {
+    FHPcSectionSummary = 0,
+    FHPcSectionGames,
+    FHPcSectionDetails,
+    FHPcSectionActions,
+    FHPcSectionCount
+};
+
+typedef NS_ENUM(NSInteger, FHPcSummaryRow) {
+    FHPcSummaryRowStatus = 0,
+    FHPcSummaryRowPlayNow,
+    FHPcSummaryRowPrice,
+    FHPcSummaryRowPing,
+    FHPcSummaryRowGpu,
+    FHPcSummaryRowCpu,
+    FHPcSummaryRowButtons,
+};
+
+typedef NS_ENUM(NSInteger, FHPcActionRow) {
+    FHPcActionFavorite = 0,
+    FHPcActionAddToMoonlight,
+    FHPcActionMeasurePing,
+    FHPcActionOpenWeb,
+    FHPcActionCount
+};
+
 static const NSUInteger kGamesPreview = 6;
 static const CGSize kLogo = {92, 35};
 
+@interface FHPcSummaryButtonsCell : UITableViewCell
+@property (nonatomic, strong, readonly) UIButton *playButton;
+@property (nonatomic, strong, readonly) UIButton *scheduleButton;
+@property (nonatomic, copy, nullable) void (^onPlayTap)(void);
+@property (nonatomic, copy, nullable) void (^onScheduleTap)(void);
+- (void)configureBookable:(BOOL)bookable canScheduleBooking:(BOOL)canScheduleBooking;
+@end
+
+@implementation FHPcSummaryButtonsCell
+
+- (instancetype)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    if ((self = [super initWithStyle:style reuseIdentifier:reuseIdentifier])) {
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        _playButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        _playButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [_playButton addTarget:self action:@selector(handlePlayTap) forControlEvents:UIControlEventTouchUpInside];
+
+        _scheduleButton = [UIButton buttonWithType:UIButtonTypeSystem];
+        _scheduleButton.translatesAutoresizingMaskIntoConstraints = NO;
+        [_scheduleButton addTarget:self action:@selector(handleScheduleTap) forControlEvents:UIControlEventTouchUpInside];
+
+        UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_playButton, _scheduleButton]];
+        stack.axis = UILayoutConstraintAxisVertical;
+        stack.spacing = 10.0;
+        stack.alignment = UIStackViewAlignmentFill;
+        stack.distribution = UIStackViewDistributionFill;
+        stack.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.contentView addSubview:stack];
+
+        NSLayoutConstraint *bottom = [stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-12.0];
+        bottom.priority = UILayoutPriorityDefaultHigh;
+
+        [NSLayoutConstraint activateConstraints:@[
+            [stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:12.0],
+            bottom,
+            [stack.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
+            [stack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
+        ]];
+    }
+    return self;
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    self.onPlayTap = nil;
+    self.onScheduleTap = nil;
+}
+
+- (void)configureBookable:(BOOL)bookable canScheduleBooking:(BOOL)canScheduleBooking {
+    UIButtonConfiguration *playCfg = [UIButtonConfiguration filledButtonConfiguration];
+    playCfg.buttonSize = UIButtonConfigurationSizeLarge;
+    playCfg.title = @"Забронировать и подключить";
+    playCfg.image = [UIImage systemImageNamed:@"play.fill"];
+    playCfg.imagePadding = 8.0;
+    if (bookable) {
+        playCfg.baseBackgroundColor = [UIColor systemGreenColor];
+        playCfg.baseForegroundColor = [UIColor whiteColor];
+    }
+    self.playButton.configuration = playCfg;
+    self.playButton.enabled = bookable;
+
+    UIButtonConfiguration *schedCfg = [UIButtonConfiguration tintedButtonConfiguration];
+    schedCfg.buttonSize = UIButtonConfigurationSizeLarge;
+    schedCfg.title = @"Забронировать на время";
+    schedCfg.image = [UIImage systemImageNamed:@"calendar.badge.plus"];
+    schedCfg.imagePadding = 8.0;
+    self.scheduleButton.configuration = schedCfg;
+    self.scheduleButton.hidden = !canScheduleBooking;
+}
+
+- (void)handlePlayTap {
+    if (self.onPlayTap) self.onPlayTap();
+}
+
+- (void)handleScheduleTap {
+    if (self.onScheduleTap) self.onScheduleTap();
+}
+
+@end
+
 @interface FHPcViewController ()
 @property (nonatomic, strong) FHPc *pc;
-@property (nonatomic, strong, nullable) NSArray<FHGame *> *games;   // nil, пока список не загружен
+@property (nonatomic, strong, nullable) NSArray<FHGame *> *games;
 @property (nonatomic) BOOL playStationKnown;
-@property (nonatomic) NSInteger foghubPingMs;              // Базовый пинг до сайта; 0, если ещё не измерялся
+@property (nonatomic) NSInteger foghubPingMs;
 @property (nonatomic, strong) NSDate *foghubPingAt;
-@property (nonatomic, strong) NSArray<NSArray<NSString *> *> *primaryInfo;
-@property (nonatomic, strong) NSArray<NSArray<NSString *> *> *secondaryInfo;
-@property (nonatomic, strong) NSArray<NSArray<NSString *> *> *info;
+@property (nonatomic, strong) NSArray<NSNumber *> *summaryRows;
+@property (nonatomic, strong) NSArray<NSArray<NSString *> *> *detailsInfo;
 @property (nonatomic) BOOL detailsExpanded;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, strong) NSArray<FHGame *> *topGames;
@@ -71,6 +183,11 @@ static const CGSize kLogo = {92, 35};
     [_timer invalidate];
 }
 
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshPingRows];
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     __weak FHPcViewController *weakSelf = self;
@@ -78,7 +195,7 @@ static const CGSize kLogo = {92, 35};
     self.timer = [NSTimer scheduledTimerWithTimeInterval:5 repeats:YES block:^(NSTimer *t) {
         FHPcViewController *s = weakSelf; if (!s) { [t invalidate]; return; }
         [[FHPingService shared] requestPcs:@[@(s.pc.pcId)] force:NO];   // Замеряет повторно не чаще раза в 30 с
-        [s rebuild];                                                     // Обновляет подпись давности замера
+        [s refreshPingRows];
     }];
 }
 
@@ -96,7 +213,6 @@ static const CGSize kLogo = {92, 35};
     self.gamesLoadError = nil;
     [self rebuild];
 
-    // 1. Официальный JSON API: GET /gamer/pc/view?id=&expand=games (игры и обложки PcGame.url_image / url_capsule_image).
     [[FHClient shared] fetchPcView:self.pc.pcId expandGames:YES completion:^(FHPc * _Nullable pc, NSError * _Nullable err) {
         FHPcViewController *s = weakSelf;
         if (!s || s.refreshToken != token) return;
@@ -115,7 +231,6 @@ static const CGSize kLogo = {92, 35};
         [s rebuild];
     }];
 
-    // 2. HTML /pc/preview: остался только для адреса Sunshine/Moonlight (TCP-пинг) и признака PS5.
     [[FHClient shared] fetchPreviewExtras:self.pc.pcId completion:^(BOOL ps5, NSString * _Nullable moonlightAddr, NSError * _Nullable err) {
         FHPcViewController *s = weakSelf;
         if (!s || s.refreshToken != token) return;
@@ -141,68 +256,82 @@ static const CGSize kLogo = {92, 35};
         if (!s) return;
         s.foghubPingMs = ms == 0 ? 1 : ms;
         s.foghubPingAt = [NSDate date];
-        [s rebuild];
+        [s refreshPingRows];
     }];
-    [self rebuild];
+    [self refreshPingRows];
 }
 
 - (void)pingUpdated:(NSNotification *)n {
-    if ([n.userInfo[@"pcId"] integerValue] == self.pc.pcId) [self rebuild];
+    if ([n.userInfo[@"pcId"] integerValue] == self.pc.pcId) {
+        [self refreshPingRows];
+    }
 }
 
 - (NSString *)address { return [[FHClient shared] bestMoonlightAddress:self.pc.pcId]; }
 
-- (void)rebuild {
-    FHPc *pc = self.pc;
-    self.favButton.image = [UIImage systemImageNamed:(pc.hasViewDetails && pc.isFavorite) ? @"star.fill" : @"star"];
+- (NSString *)foghubPingText {
+    NSString *fh = self.foghubPingMs == 0 ? @"…" : (self.foghubPingMs > 0 ? [NSString stringWithFormat:@"%ld мс", (long)self.foghubPingMs] : @"нет ответа");
+    if (self.foghubPingAt) fh = [fh stringByAppendingFormat:@" · %@", [FHPingService ageText:self.foghubPingAt]];
+    return fh;
+}
 
-    NSMutableArray *primary = [NSMutableArray array];
-    NSMutableArray *secondary = [NSMutableArray array];
-    NSString *status = pc.bookable ? @"🟢 свободен (FH)" : (pc.busy ? @"🔴 занят" : [NSString stringWithFormat:@"⚪️ %@", pc.status ?: @"?"]);
-    [primary addObject:@[@"Статус", status]];
+- (NSArray<NSNumber *> *)buildSummaryRows {
+    FHPc *pc = self.pc;
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray array];
+    [rows addObject:@(FHPcSummaryRowStatus)];
     if (pc.hasViewDetails && pc.viewLoadedWithAuth) {
-        [primary addObject:@[@"Запуск сейчас", pc.canPlay ? @"доступен" : @"недоступен"]];
+        [rows addObject:@(FHPcSummaryRowPlayNow)];
     }
-    [primary addObject:@[@"Цена", [pc formattedPricePerHour]]];
-    if (pc.gpu.length) [primary addObject:@[@"Видеокарта", pc.gpu]];
-    if (pc.ramGb > 0) {
-        [primary addObject:@[@"ОЗУ", pc.ramAuto ? [NSString stringWithFormat:@"%ld ГБ (авто)", (long)pc.ramGb]
-                                                 : [NSString stringWithFormat:@"%ld ГБ", (long)pc.ramGb]]];
+    [rows addObject:@(FHPcSummaryRowPrice)];
+    [rows addObject:@(FHPcSummaryRowPing)];
+    if (pc.gpu.length > 0) {
+        [rows addObject:@(FHPcSummaryRowGpu)];
     }
-    if (pc.resolutionText.length) [primary addObject:@[@"Разрешение", pc.resolutionText]];
-    if (pc.ratingTotal > 0 || pc.ratingHardware > 0) {
-        [primary addObject:@[@"Рейтинг", [NSString stringWithFormat:@"общий %.1f · железо %.1f", pc.ratingTotal, pc.ratingHardware]]];
+    if (pc.cpu.length > 0) {
+        [rows addObject:@(FHPcSummaryRowCpu)];
     }
-    FHPingService *ps = [FHPingService shared];
-    FHPingResult *r = [ps resultForPc:pc.pcId];
-    NSString *pingText;
-    if (r) {
-        pingText = r.ms >= 0 ? [NSString stringWithFormat:@"%ld мс · %@", (long)r.ms, [FHPingService ageText:r.at]]
-                             : [NSString stringWithFormat:@"нет ответа · %@", [FHPingService ageText:r.at]];
-        if ([ps isMeasuring:pc.pcId]) pingText = [pingText stringByAppendingString:@" ↻"];
-    } else {
-        pingText = [ps isMeasuring:pc.pcId] ? @"меряю…" : @"-";
-    }
-    [primary addObject:@[@"📶 Пинг до ПК (TCP)", pingText]];
+    [rows addObject:@(FHPcSummaryRowButtons)];
+    return rows;
+}
+
+- (NSArray<NSArray<NSString *> *> *)buildDetailsInfo {
+    FHPc *pc = self.pc;
+    NSMutableArray<NSArray<NSString *> *> *details = [NSMutableArray array];
 
     NSString *insecPrice = [pc formattedInsecurePricePerHour];
-    if (insecPrice.length) [secondary addObject:@[@"Цена insecure", insecPrice]];
+    if (insecPrice.length) [details addObject:@[@"Цена insecure", insecPrice]];
     if (pc.hasViewDetails && pc.hourback > 0) {
-        [secondary addObject:@[@"Кешбэк (бонусы/час)", [NSString stringWithFormat:@"%ld%%", (long)pc.hourback]]];
+        [details addObject:@[@"Кешбэк (бонусы/час)", [NSString stringWithFormat:@"%ld%%", (long)pc.hourback]]];
     }
-    if (pc.cpu.length) [secondary addObject:@[@"Процессор", pc.cpu]];
-    [secondary addObject:@[@"Виртуальный дисплей", pc.virtualDisplay ? @"да" : @"нет"]];
+    if (pc.ramGb > 0) {
+        [details addObject:@[@"ОЗУ", pc.ramAuto ? [NSString stringWithFormat:@"%ld ГБ (авто)", (long)pc.ramGb]
+                                                 : [NSString stringWithFormat:@"%ld ГБ", (long)pc.ramGb]]];
+    }
+    if (pc.resolutionText.length) [details addObject:@[@"Разрешение", pc.resolutionText]];
+    if (pc.ratingTotal > 0 || pc.ratingHardware > 0) {
+        [details addObject:@[@"Рейтинг", [NSString stringWithFormat:@"общий %.1f · железо %.1f", pc.ratingTotal, pc.ratingHardware]]];
+    }
+    [details addObject:@[@"Виртуальный дисплей", pc.virtualDisplay ? @"да" : @"нет"]];
     NSString *mic = @"нет";
     if (pc.microphone && pc.streamingMicrophone) mic = @"да (передача в стрим)";
     else if (pc.microphone) mic = @"да (без передачи в стрим)";
     else if (pc.streamingMicrophone) mic = @"передача в стрим";
-    [secondary addObject:@[@"Микрофон", mic]];
-    [secondary addObject:@[@"DLSS", pc.dlss5 ? @"да" : @"нет"]];
-    [secondary addObject:@[@"Бесплатная установка", pc.freeInstall ? @"да" : @"нет"]];
-    [secondary addObject:@[@"PS5", pc.playStation ? @"есть" : @"нет"]];
-    if (pc.merchant.length) [secondary addObject:@[@"Мерчант", pc.merchant]];
+    [details addObject:@[@"Микрофон", mic]];
+    [details addObject:@[@"DLSS", pc.dlss5 ? @"да" : @"нет"]];
+    [details addObject:@[@"Бесплатная установка", pc.freeInstall ? @"да" : @"нет"]];
+    [details addObject:@[@"PS5", pc.playStation ? @"есть" : @"нет"]];
+    if (pc.booking && pc.booking.enabled) {
+        NSMutableArray<NSString *> *parts = [NSMutableArray array];
+        if (pc.booking.maxLength > 0) [parts addObject:[NSString stringWithFormat:@"до %ld ч", (long)pc.booking.maxLength]];
+        if (pc.booking.days > 0) [parts addObject:[NSString stringWithFormat:@"на %ld дн.", (long)pc.booking.days]];
+        if (pc.booking.delay > 0) [parts addObject:[NSString stringWithFormat:@"опоздание %ld мин", (long)pc.booking.delay]];
+        if (pc.booking.penalty > 0) [parts addObject:[NSString stringWithFormat:@"штраф %ld ₽", (long)pc.booking.penalty]];
+        NSString *summary = parts.count ? [parts componentsJoinedByString:@" · "] : (pc.canScheduleBooking ? @"доступно" : @"недоступно");
+        [details addObject:@[@"Бронирование", summary]];
+    }
+    if (pc.merchant.length) [details addObject:@[@"Мерчант", pc.merchant]];
     if (pc.regionName.length || pc.region) {
-        [secondary addObject:@[@"Регион", pc.regionName.length ? pc.regionName : [NSString stringWithFormat:@"ID %@", pc.region]]];
+        [details addObject:@[@"Регион", pc.regionName.length ? pc.regionName : [NSString stringWithFormat:@"ID %@", pc.region]]];
     }
     if (pc.hasViewDetails && pc.viewLoadedWithAuth) {
         NSString *favText;
@@ -211,60 +340,66 @@ static const CGSize kLogo = {92, 35};
         } else {
             favText = pc.favoriteCount > 0 ? [NSString stringWithFormat:@"нет (у игроков: %ld)", (long)pc.favoriteCount] : @"нет";
         }
-        [secondary addObject:@[@"Избранное", favText]];
+        [details addObject:@[@"Избранное", favText]];
     } else if (pc.favoriteCount > 0) {
-        [secondary addObject:@[@"В избранном у игроков", [NSString stringWithFormat:@"%ld", (long)pc.favoriteCount]]];
+        [details addObject:@[@"В избранном у игроков", [NSString stringWithFormat:@"%ld", (long)pc.favoriteCount]]];
     }
-    if (pc.dateUpdate.length) [secondary addObject:@[@"Обновлено", pc.dateUpdate]];
+    if (pc.dateUpdate.length) [details addObject:@[@"Обновлено", pc.dateUpdate]];
 
     NSString *addr = [self address];
-    [secondary addObject:@[@"Адрес Moonlight", addr ? [FHActions plainAddress:addr] : (self.loadingPreview ? @"…" : @"-")]];
-    NSString *fh = self.foghubPingMs == 0 ? @"…" : (self.foghubPingMs > 0 ? [NSString stringWithFormat:@"%ld мс", (long)self.foghubPingMs] : @"нет ответа");
-    if (self.foghubPingAt) fh = [fh stringByAppendingFormat:@" · %@", [FHPingService ageText:self.foghubPingAt]];
-    [secondary addObject:@[@"Пинг до сайта foghub.ru", fh]];
-    self.primaryInfo = primary;
-    self.secondaryInfo = secondary;
-    self.info = [self visibleInfo];
+    [details addObject:@[@"Адрес Moonlight", addr ? [FHActions plainAddress:addr] : (self.loadingPreview ? @"…" : @"-")]];
+    [details addObject:@[@"Пинг до сайта foghub.ru", [self foghubPingText]]];
+    return details;
+}
+
+- (void)rebuild {
+    FHPc *pc = self.pc;
+    self.favButton.image = [UIImage systemImageNamed:(pc.hasViewDetails && pc.isFavorite) ? @"star.fill" : @"star"];
+    self.summaryRows = [self buildSummaryRows];
+    self.detailsInfo = [self buildDetailsInfo];
     [self.tableView reloadData];
 }
 
-- (NSArray<NSArray<NSString *> *> *)visibleInfo {
-    NSMutableArray *rows = [NSMutableArray arrayWithArray:self.primaryInfo ?: @[]];
-    if (self.secondaryInfo.count) {
-        if (self.detailsExpanded) [rows addObjectsFromArray:self.secondaryInfo];
-        [rows addObject:@[self.detailsExpanded ? @"Свернуть" : @"Подробнее", @""]];
-    }
-    return rows;
-}
+- (void)refreshPingRows {
+    self.detailsInfo = [self buildDetailsInfo];
+    if (!self.isViewLoaded || self.tableView.numberOfSections <= FHPcSectionDetails) return;
 
-- (BOOL)isDetailsToggleRow:(NSInteger)row {
-    if (self.secondaryInfo.count == 0) return NO;
-    return row == (NSInteger)self.primaryInfo.count + (self.detailsExpanded ? (NSInteger)self.secondaryInfo.count : 0);
+    NSMutableArray<NSIndexPath *> *paths = [NSMutableArray array];
+    NSUInteger pingIdx = [self.summaryRows indexOfObject:@(FHPcSummaryRowPing)];
+    if (pingIdx != NSNotFound && (NSInteger)pingIdx < [self.tableView numberOfRowsInSection:FHPcSectionSummary]) {
+        [paths addObject:[NSIndexPath indexPathForRow:(NSInteger)pingIdx inSection:FHPcSectionSummary]];
+    }
+    if (self.detailsExpanded && self.detailsInfo.count > 0) {
+        NSInteger fhRow = (NSInteger)self.detailsInfo.count;
+        if (fhRow < [self.tableView numberOfRowsInSection:FHPcSectionDetails]) {
+            [paths addObject:[NSIndexPath indexPathForRow:fhRow inSection:FHPcSectionDetails]];
+        }
+    }
+    if (paths.count > 0) {
+        [self.tableView reconfigureRowsAtIndexPaths:paths];
+    }
 }
 
 - (void)toggleDetails {
-    NSUInteger primaryCount = self.primaryInfo.count;
-    NSUInteger secondaryCount = self.secondaryInfo.count;
-    if (secondaryCount == 0) return;
+    NSUInteger count = self.detailsInfo.count;
+    if (count == 0) return;
     BOOL expanding = !self.detailsExpanded;
     self.detailsExpanded = expanding;
-    self.info = [self visibleInfo];
 
-    NSMutableArray<NSIndexPath *> *changed = [NSMutableArray array];
-    for (NSUInteger i = 0; i < secondaryCount; i++) {
-        [changed addObject:[NSIndexPath indexPathForRow:(NSInteger)(primaryCount + i) inSection:FHPcSectionInfo]];
+    NSMutableArray<NSIndexPath *> *changed = [NSMutableArray arrayWithCapacity:count];
+    for (NSUInteger i = 0; i < count; i++) {
+        [changed addObject:[NSIndexPath indexPathForRow:(NSInteger)(i + 1) inSection:FHPcSectionDetails]];
     }
-    NSIndexPath *toggle = [NSIndexPath indexPathForRow:(NSInteger)primaryCount + (expanding ? (NSInteger)secondaryCount : 0) inSection:FHPcSectionInfo];
+    NSIndexPath *toggle = [NSIndexPath indexPathForRow:0 inSection:FHPcSectionDetails];
     [self.tableView performBatchUpdates:^{
-        if (expanding) [self.tableView insertRowsAtIndexPaths:changed withRowAnimation:UITableViewRowAnimationFade];
-        else [self.tableView deleteRowsAtIndexPaths:changed withRowAnimation:UITableViewRowAnimationFade];
+        if (expanding) {
+            [self.tableView insertRowsAtIndexPaths:changed withRowAnimation:UITableViewRowAnimationFade];
+        } else {
+            [self.tableView deleteRowsAtIndexPaths:changed withRowAnimation:UITableViewRowAnimationFade];
+        }
     } completion:nil];
-    // Индекс строки-переключателя уже в новой раскладке: обновляем её после вставки/удаления,
-    // а не внутри batch (там reload использует старые индексы).
-    [self.tableView reloadRowsAtIndexPaths:@[toggle] withRowAnimation:UITableViewRowAnimationNone];
+    [self.tableView reconfigureRowsAtIndexPaths:@[toggle]];
 }
-
-#pragma mark - Избранное (POST /gamer/pc/favorite)
 
 - (void)promptFavorite {
     if (![FHClient shared].hasStoredAuth) {
@@ -324,8 +459,6 @@ static const CGSize kLogo = {92, 35};
     [self presentViewController:a animated:YES completion:nil];
 }
 
-#pragma mark - Таблица
-
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return FHPcSectionCount; }
 
 - (NSInteger)gameRows {
@@ -334,11 +467,33 @@ static const CGSize kLogo = {92, 35};
     return (NSInteger)MIN(self.games.count, kGamesPreview) + (self.games.count > kGamesPreview ? 1 : 0);
 }
 
+- (void)openScheduleBooking {
+    if (!self.pc.canScheduleBooking) return;
+    __weak FHPcViewController *weakSelf = self;
+    if (![FHClient shared].hasStoredAuth) {
+        [FHActions presentLoginFrom:self completion:^(BOOL ok) {
+            FHPcViewController *s = weakSelf;
+            if (ok && s) [s refresh];
+        }];
+        return;
+    }
+    FHBookingSlotViewController *vc = [[FHBookingSlotViewController alloc] initForCreateWithPc:self.pc];
+    vc.onSuccess = ^(FHPcBooking *booking) {
+        FHPcViewController *s = weakSelf;
+        if (!s) return;
+        if (s.onChange) s.onChange();
+        [s refresh];
+    };
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case FHPcSectionInfo: return (NSInteger)self.info.count;
+        case FHPcSectionSummary: return (NSInteger)self.summaryRows.count;
         case FHPcSectionGames: return [self gameRows];
-        default: return 5;
+        case FHPcSectionDetails: return 1 + (self.detailsExpanded ? (NSInteger)self.detailsInfo.count : 0);
+        case FHPcSectionActions: return FHPcActionCount;
+        default: return 0;
     }
 }
 
@@ -350,69 +505,171 @@ static const CGSize kLogo = {92, 35};
     return nil;
 }
 
+- (void)configurePingContent:(UIListContentConfiguration *)cfg {
+    FHPc *pc = self.pc;
+    FHPingService *ps = [FHPingService shared];
+    FHPingResult *r = [ps resultForPc:pc.pcId];
+    BOOL measuring = [ps isMeasuring:pc.pcId];
+    NSString *pingText;
+    UIColor *pingColor;
+    if (r) {
+        if (r.ms >= 0) {
+            pingText = [NSString stringWithFormat:@"%ld мс · %@", (long)r.ms, [FHPingService ageText:r.at]];
+            pingColor = r.ms <= 40 ? [UIColor systemGreenColor] : (r.ms <= 80 ? [UIColor systemOrangeColor] : [UIColor systemRedColor]);
+        } else {
+            pingText = [NSString stringWithFormat:@"нет ответа · %@", [FHPingService ageText:r.at]];
+            pingColor = [UIColor systemRedColor];
+        }
+        if (measuring) pingText = [pingText stringByAppendingString:@" ↻"];
+    } else if (measuring) {
+        pingText = @"меряю…";
+        pingColor = [UIColor secondaryLabelColor];
+    } else if (pc.siteLatencyMs >= 0) {
+        pingText = [NSString stringWithFormat:@"%ld мс (сервер)", (long)pc.siteLatencyMs];
+        pingColor = [UIColor secondaryLabelColor];
+    } else {
+        pingText = @"-";
+        pingColor = [UIColor tertiaryLabelColor];
+    }
+    cfg.text = @"Пинг";
+    cfg.secondaryText = pingText;
+    cfg.secondaryTextProperties.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightRegular];
+    cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+    cfg.image = [UIImage systemImageNamed:@"wifi"];
+    cfg.imageProperties.tintColor = pingColor;
+}
+
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)ip {
-    if (ip.section == FHPcSectionInfo) {
-        if ([self isDetailsToggleRow:ip.row]) {
-            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"infoToggle"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"infoToggle"];
-            cell.textLabel.text = self.detailsExpanded ? @"Свернуть" : @"Подробнее";
-            cell.textLabel.textColor = self.view.tintColor;
-            cell.accessoryType = UITableViewCellAccessoryNone;
-            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (ip.section == FHPcSectionSummary) {
+        FHPcSummaryRow rowType = (FHPcSummaryRow)self.summaryRows[(NSUInteger)ip.row].integerValue;
+        if (rowType == FHPcSummaryRowButtons) {
+            FHPcSummaryButtonsCell *cell = [tableView dequeueReusableCellWithIdentifier:@"summaryButtons"];
+            if (!cell) {
+                cell = [[FHPcSummaryButtonsCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"summaryButtons"];
+            }
+            [cell configureBookable:self.pc.bookable canScheduleBooking:self.pc.canScheduleBooking];
+            __weak FHPcViewController *weakSelf = self;
+            cell.onPlayTap = ^{
+                [weakSelf startBookingWithGameId:nil];
+            };
+            cell.onScheduleTap = ^{
+                [weakSelf openScheduleBooking];
+            };
             return cell;
         }
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"info"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"info"];
-        cell.textLabel.text = self.info[ip.row][0];
-        cell.textLabel.textColor = [UIColor labelColor];
-        cell.detailTextLabel.text = self.info[ip.row][1];
-        cell.detailTextLabel.numberOfLines = 2;
+
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"summaryInfo"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"summaryInfo"];
         cell.accessoryType = UITableViewCellAccessoryNone;
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        UIListContentConfiguration *cfg = [UIListContentConfiguration valueCellConfiguration];
+        FHPc *pc = self.pc;
+        switch (rowType) {
+            case FHPcSummaryRowStatus: {
+                UIColor *statusColor = pc.bookable ? [UIColor systemGreenColor]
+                    : (pc.busy ? [UIColor systemRedColor] : [UIColor tertiaryLabelColor]);
+                NSString *statusText = pc.bookable ? @"свободен (FH)"
+                    : (pc.busy ? @"занят" : (pc.status.length ? pc.status : @"?"));
+                UIImageSymbolConfiguration *dotCfg = [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIImageSymbolWeightRegular];
+                cfg.text = @"Статус";
+                cfg.secondaryText = statusText;
+                cfg.secondaryTextProperties.color = pc.bookable ? [UIColor systemGreenColor]
+                    : (pc.busy ? [UIColor systemRedColor] : [UIColor secondaryLabelColor]);
+                cfg.image = [UIImage systemImageNamed:@"circle.fill" withConfiguration:dotCfg];
+                cfg.imageProperties.tintColor = statusColor;
+                break;
+            }
+            case FHPcSummaryRowPlayNow:
+                cfg.text = @"Запуск сейчас";
+                cfg.secondaryText = pc.canPlay ? @"доступен" : @"недоступен";
+                cfg.secondaryTextProperties.color = pc.canPlay ? [UIColor systemGreenColor] : [UIColor secondaryLabelColor];
+                break;
+            case FHPcSummaryRowPrice:
+                cfg.text = @"Цена";
+                cfg.secondaryText = [pc formattedPricePerHour];
+                cfg.secondaryTextProperties.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightBold];
+                cfg.secondaryTextProperties.color = [UIColor labelColor];
+                break;
+            case FHPcSummaryRowPing:
+                [self configurePingContent:cfg];
+                break;
+            case FHPcSummaryRowGpu:
+                cfg.text = @"Видеокарта";
+                cfg.secondaryText = pc.gpu;
+                cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+                cfg.secondaryTextProperties.numberOfLines = 2;
+                break;
+            case FHPcSummaryRowCpu:
+                cfg.text = @"Процессор";
+                cfg.secondaryText = pc.cpu;
+                cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+                cfg.secondaryTextProperties.numberOfLines = 2;
+                break;
+            case FHPcSummaryRowButtons:
+                break;
+        }
+        cell.contentConfiguration = cfg;
         return cell;
     }
+
     if (ip.section == FHPcSectionGames) {
-        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"game"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"game"];
-        cell.imageView.image = nil;
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"game"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"game"];
         cell.accessoryType = UITableViewCellAccessoryNone;
-        cell.textLabel.textColor = [UIColor labelColor];
-        cell.textLabel.numberOfLines = 1;
-        cell.detailTextLabel.text = nil;
-        cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
         if (!self.games) {
+            UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
             if (self.gamesLoadError.length) {
-                cell.textLabel.text = [NSString stringWithFormat:@"Ошибка загрузки игр: %@ (нажмите, чтобы повторить)", self.gamesLoadError];
-                cell.textLabel.textColor = [UIColor systemRedColor];
-                cell.textLabel.numberOfLines = 0;
+                cfg.text = [NSString stringWithFormat:@"Ошибка загрузки игр: %@ (нажмите, чтобы повторить)", self.gamesLoadError];
+                cfg.textProperties.color = [UIColor systemRedColor];
+                cfg.textProperties.numberOfLines = 0;
                 cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             } else {
-                cell.textLabel.text = @"Загрузка…";
+                cfg.text = @"Загрузка…";
+                cfg.textProperties.color = [UIColor secondaryLabelColor];
             }
+            cell.contentConfiguration = cfg;
             return cell;
         }
         if (self.games.count == 0) {
-            cell.textLabel.text = @"Список игр пуст";
-            cell.textLabel.textColor = [UIColor secondaryLabelColor];
+            UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
+            cfg.text = @"Список игр пуст";
+            cfg.textProperties.color = [UIColor secondaryLabelColor];
+            cell.contentConfiguration = cfg;
             return cell;
         }
         if ((NSUInteger)ip.row >= kGamesPreview) {
-            cell.textLabel.text = [NSString stringWithFormat:@"Все игры (%lu)…", (unsigned long)self.games.count];
-            cell.textLabel.textColor = self.view.tintColor;
+            UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
+            cfg.text = [NSString stringWithFormat:@"Все игры (%lu)…", (unsigned long)self.games.count];
+            cfg.textProperties.color = self.view.tintColor;
+            cell.contentConfiguration = cfg;
             cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             return cell;
         }
-        FHGame *g = [self previewGames][ip.row];
-        cell.textLabel.text = g.name.length ? g.name : [NSString stringWithFormat:@"Игра #%ld", (long)g.gameId];
-        cell.detailTextLabel.text = g.launcherType;
-        cell.accessoryType = UITableViewCellAccessoryDetailDisclosureButton;
-        cell.selectionStyle = self.pc.bookable ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
 
+        FHGame *g = [self previewGames][ip.row];
         NSString *thumb = [g preferredThumbnailURL];
         NSString *logoURL = g.urlCapsuleImage.length ? g.urlCapsuleImage
             : (g.urlImage.length ? g.urlImage
                : (thumb.length ? thumb : [[FHClient shared] cachedLogoForGameId:g.gameId]));
         UIImage *cached = logoURL.length ? [[FHImageCache shared] cachedImageForURL:logoURL] : nil;
-        cell.imageView.image = [FHImageCache thumbnail:cached size:kLogo];
+
+        UIListContentConfiguration *cfg = [UIListContentConfiguration subtitleCellConfiguration];
+        cfg.text = g.name.length ? g.name : [NSString stringWithFormat:@"Игра #%ld", (long)g.gameId];
+        cfg.textProperties.numberOfLines = 1;
+        cfg.secondaryText = g.launcherType;
+        cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+        cfg.imageProperties.maximumSize = kLogo;
+        cfg.imageProperties.reservedLayoutSize = kLogo;
+        cfg.imageProperties.cornerRadius = 6.0;
+        cfg.image = [FHImageCache thumbnail:cached size:kLogo];
+        cell.contentConfiguration = cfg;
+        cell.accessoryType = UITableViewCellAccessoryDetailDisclosureButton;
+        cell.selectionStyle = self.pc.bookable ? UITableViewCellSelectionStyleDefault : UITableViewCellSelectionStyleNone;
+
         if (!cached && logoURL.length) {
             NSInteger gid = g.gameId;
             __weak FHPcViewController *weakSelf = self;
@@ -422,40 +679,89 @@ static const CGSize kLogo = {92, 35};
                 UITableViewCell *c = [s.tableView cellForRowAtIndexPath:ip];
                 NSArray<FHGame *> *cur = [s previewGames];
                 if (c && (NSUInteger)ip.row < cur.count && cur[ip.row].gameId == gid) {
-                    c.imageView.image = [FHImageCache thumbnail:img size:kLogo];
+                    if ([c.contentConfiguration isKindOfClass:[UIListContentConfiguration class]]) {
+                        UIListContentConfiguration *updated = [(UIListContentConfiguration *)c.contentConfiguration copy];
+                        updated.image = [FHImageCache thumbnail:img size:kLogo];
+                        c.contentConfiguration = updated;
+                    }
                 }
             }];
         }
         return cell;
     }
-    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"act"] ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"act"];
-    cell.accessoryType = UITableViewCellAccessoryNone;
-    cell.imageView.image = nil;
-    cell.textLabel.textColor = self.view.tintColor;
-    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-    switch (ip.row) {
-        case 0:
-            cell.textLabel.text = @"Забронировать и подключить…";
-            cell.textLabel.textColor = self.pc.bookable ? [UIColor systemRedColor] : [UIColor tertiaryLabelColor];
-            break;
-        case 1:
-            cell.textLabel.text = (self.pc.hasViewDetails && self.pc.isFavorite)
-                ? @"Избранное: изменить или удалить…"
-                : @"Добавить в избранное…";
-            break;
-        case 2:
-            cell.textLabel.text = @"Только добавить в Moonlight";
-            if (![self address]) cell.textLabel.textColor = [UIColor tertiaryLabelColor];
-            break;
-        case 3: cell.textLabel.text = @"Измерить пинг сейчас"; break;
-        default: cell.textLabel.text = @"Открыть на foghub.ru"; break;
+
+    if (ip.section == FHPcSectionDetails) {
+        if (ip.row == 0) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"detailsToggle"]
+                ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"detailsToggle"];
+            UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
+            cfg.text = self.detailsExpanded ? @"Свернуть" : @"Подробнее";
+            cfg.textProperties.color = self.view.tintColor;
+            cfg.image = [UIImage systemImageNamed:(self.detailsExpanded ? @"chevron.up" : @"chevron.down")];
+            cfg.imageProperties.tintColor = self.view.tintColor;
+            cell.contentConfiguration = cfg;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            return cell;
+        }
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"detailsInfo"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"detailsInfo"];
+        NSArray<NSString *> *item = self.detailsInfo[(NSUInteger)(ip.row - 1)];
+        UIListContentConfiguration *cfg = [UIListContentConfiguration valueCellConfiguration];
+        cfg.text = item[0];
+        cfg.textProperties.color = [UIColor labelColor];
+        cfg.secondaryText = item[1];
+        cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+        cfg.secondaryTextProperties.numberOfLines = 2;
+        cell.contentConfiguration = cfg;
+        cell.accessoryType = UITableViewCellAccessoryNone;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        return cell;
     }
+
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"action"]
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"action"];
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
+    cfg.textProperties.color = self.view.tintColor;
+    cfg.imageProperties.tintColor = self.view.tintColor;
+
+    switch ((FHPcActionRow)ip.row) {
+        case FHPcActionFavorite: {
+            BOOL isFav = (self.pc.hasViewDetails && self.pc.isFavorite);
+            cfg.text = isFav ? @"Избранное: изменить или удалить…" : @"Добавить в избранное…";
+            cfg.image = [UIImage systemImageNamed:(isFav ? @"star.fill" : @"star")];
+            if (isFav) cfg.imageProperties.tintColor = [UIColor systemYellowColor];
+            break;
+        }
+        case FHPcActionAddToMoonlight: {
+            BOOL hasAddr = ([self address].length > 0);
+            cfg.text = @"Только добавить в Moonlight";
+            cfg.image = [UIImage systemImageNamed:@"desktopcomputer.and.arrow.down"];
+            if (!hasAddr) {
+                cfg.textProperties.color = [UIColor tertiaryLabelColor];
+                cfg.imageProperties.tintColor = [UIColor tertiaryLabelColor];
+            }
+            break;
+        }
+        case FHPcActionMeasurePing:
+            cfg.text = @"Измерить пинг сейчас";
+            cfg.image = [UIImage systemImageNamed:@"antenna.radiowaves.left.and.right"];
+            break;
+        case FHPcActionOpenWeb:
+            cfg.text = @"Открыть на foghub.ru";
+            cfg.image = [UIImage systemImageNamed:@"safari"];
+            break;
+        case FHPcActionCount:
+            break;
+    }
+    cell.contentConfiguration = cfg;
     return cell;
 }
 
 - (void)setGames:(NSArray<FHGame *> *)games {
     _games = games;
-    // Сначала игры с обложками, остальные по алфавиту.
     NSArray *sorted = [games sortedArrayUsingComparator:^NSComparisonResult(FHGame *a, FHGame *b) {
         BOOL aHas = (a.urlCapsuleImage.length > 0 || a.urlImage.length > 0 || [a preferredThumbnailURL].length > 0);
         BOOL bHas = (b.urlCapsuleImage.length > 0 || b.urlImage.length > 0 || [b preferredThumbnailURL].length > 0);
@@ -473,14 +779,30 @@ static const CGSize kLogo = {92, 35};
         return;
     }
     __weak FHPcViewController *weakSelf = self;
-    UIViewController *presenter = self.navigationController ?: self;
-    [FHAutoPair confirmAndRunForPcId:self.pc.pcId name:self.pc.name gameId:gameId priceKopecks:self.pc.priceKopecks
-                                from:presenter completion:^(BOOL booked) {
-        FHPcViewController *s = weakSelf;
-        if (!s) return;
-        if (booked && s.onChange) s.onChange();
-        [s refresh];
-    }];
+    void (^proceed)(void) = ^{
+        FHPcViewController *s0 = weakSelf;
+        if (!s0) return;
+        UIViewController *presenter = s0.navigationController ?: s0;
+        [FHAutoPair confirmAndRunForPcId:s0.pc.pcId name:s0.pc.name gameId:gameId priceKopecks:s0.pc.priceKopecks
+                                    from:presenter completion:^(BOOL booked) {
+            FHPcViewController *s = weakSelf;
+            if (!s) return;
+            if (booked && s.onChange) s.onChange();
+            [s refresh];
+        }];
+    };
+    if (!self.pc.virtualDisplay && !FHIsMoonlightStreamResolution16By9()) {
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Нестандартное соотношение сторон"
+                                                                       message:@"В настройках Moonlight выбрано нестандартное соотношение сторон. Выбранный ПК не поддерживает динамическое разрешение, из-за чего во время игры по краям появятся чёрные полосы."
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Продолжить" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+            proceed();
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:alert animated:YES completion:nil];
+        return;
+    }
+    proceed();
 }
 
 - (void)tableView:(UITableView *)tableView accessoryButtonTappedForRowWithIndexPath:(NSIndexPath *)ip {
@@ -512,8 +834,8 @@ static const CGSize kLogo = {92, 35};
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tableView deselectRowAtIndexPath:ip animated:YES];
     __weak FHPcViewController *weakSelf = self;
-    if (ip.section == FHPcSectionInfo) {
-        if ([self isDetailsToggleRow:ip.row]) [self toggleDetails];
+    if (ip.section == FHPcSectionDetails) {
+        if (ip.row == 0) [self toggleDetails];
         return;
     }
     if (ip.section == FHPcSectionGames) {
@@ -540,19 +862,26 @@ static const CGSize kLogo = {92, 35};
         return;
     }
     if (ip.section != FHPcSectionActions) return;
-    if (ip.row == 0) {
-        [self startBookingWithGameId:nil];
-    } else if (ip.row == 1) {
-        [self promptFavorite];
-    } else if (ip.row == 2) {
-        NSString *addr = [self address];
-        if (!addr) { [FHActions showError:@"Адрес Moonlight пока неизвестен (страница ПК не загрузилась)" from:self]; return; }
-        [FHActions addToMoonlight:addr pcId:self.pc.pcId];
-    } else if (ip.row == 3) {
-        [self measure:YES];
-    } else {
-        NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"%@/pc/preview?id=%ld", FHBaseURL, (long)self.pc.pcId]];
-        if (u) [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+    switch ((FHPcActionRow)ip.row) {
+        case FHPcActionFavorite:
+            [self promptFavorite];
+            break;
+        case FHPcActionAddToMoonlight: {
+            NSString *addr = [self address];
+            if (!addr) { [FHActions showError:@"Адрес Moonlight пока неизвестен (страница ПК не загрузилась)" from:self]; return; }
+            [FHActions addToMoonlight:addr pcId:self.pc.pcId];
+            break;
+        }
+        case FHPcActionMeasurePing:
+            [self measure:YES];
+            break;
+        case FHPcActionOpenWeb: {
+            NSURL *u = [NSURL URLWithString:[NSString stringWithFormat:@"%@/pc/preview?id=%ld", FHBaseURL, (long)self.pc.pcId]];
+            if (u) [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
+            break;
+        }
+        case FHPcActionCount:
+            break;
     }
 }
 

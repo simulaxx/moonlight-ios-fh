@@ -2,7 +2,7 @@
 //  FHBookingFlow.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHBookingFlow.h"
@@ -17,8 +17,8 @@
 @property (nonatomic, readwrite) BOOL hostWasAlreadyPaired;
 @property (nonatomic, readwrite) BOOL resumeMode;
 @property (nonatomic) BOOL fullInfoRequested;
-@property (nonatomic) BOOL pairingDone;          // Сопряжение завершилось раньше ответа на POST брони
-@property (nonatomic) BOOL pairingFailedEarly;   // Сопряжение упало во время выполнения POST брони
+@property (nonatomic) BOOL pairingDone;          // Сопряжение успело завершиться до ответа на POST брони.
+@property (nonatomic) BOOL pairingFailedEarly;   // Сопряжение завершилось ошибкой до ответа на POST брони.
 @property (nonatomic, copy, nullable) NSString *pairingFailureMessage;
 @property (nonatomic, readwrite) BOOL sessionEnded;
 @end
@@ -44,7 +44,7 @@
 
 - (FHFlowAction)bookingUnverified:(NSString *)message {
     if (self.state != FHFlowBooking) return FHFlowActionNone;
-    if (self.pairingDone && !self.hostWasAlreadyPaired) {   // Раз сопряжение с нашим PIN прошло, сервер точно доставил его на ПК
+    if (self.pairingDone && !self.hostWasAlreadyPaired) {   // Раз сопряжение с нашим PIN прошло, сервер доставил его на ПК.
         self.booked = YES;
         self.state = FHFlowDone;
         return FHFlowActionSavePairedHost;
@@ -105,7 +105,7 @@
 }
 
 - (FHFlowAction)book {
-    if (self.bookingPosts > 0) return FHFlowActionNone;   // Повторный платный POST запрещён
+    if (self.bookingPosts > 0) return FHFlowActionNone;   // Повторный платный POST запрещён.
     self.bookingPosts += 1;
     self.state = FHFlowBooking;
     return FHFlowActionPostBooking;
@@ -151,16 +151,16 @@
 
 - (FHFlowAction)pairingSucceeded {
     switch (self.state) {
-        case FHFlowBooking:            // Сопряжение успело завершиться до ответа сервера на бронь
+        case FHFlowBooking:
             self.pairingDone = YES;
             return FHFlowActionNone;
-        case FHFlowOutcomeUnknown:     // Раз сервер доставил наш PIN на ПК, бронь точно сработала
+        case FHFlowOutcomeUnknown:     // Раз ПК принял наш PIN, сервер его доставил и бронь сработала.
             self.booked = YES;
             self.state = FHFlowDone;
             self.message = nil;
             return FHFlowActionSavePairedHost;
         case FHFlowWaitingForPair:
-        case FHFlowFailedBooked:       // Если сопряжение завершилось после таймаута, всё равно считаем это успехом (если сессия не закрыта)
+        case FHFlowFailedBooked:       // Если сопряжение успело завершиться после таймаута и сессия открыта, считаем это успехом.
             if (self.sessionEnded) return FHFlowActionNone;
             self.state = FHFlowDone;
             self.message = nil;
@@ -178,7 +178,7 @@
         case FHFlowBooking:
         case FHFlowOutcomeUnknown:
         case FHFlowWaitingForPair:
-            // На этапе FHFlowBooking / FHFlowOutcomeUnknown бронь ещё может подтвердиться, поэтому запоминаем сбой до ответа bookingFinished.
+            // Бронь ещё может подтвердиться, поэтому откладываем переход до ответа bookingFinished.
             if (self.state == FHFlowBooking || self.state == FHFlowOutcomeUnknown) {
                 self.pairingFailureMessage = error;
                 if (self.state == FHFlowBooking) self.message = error;

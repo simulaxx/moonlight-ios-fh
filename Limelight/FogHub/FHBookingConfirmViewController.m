@@ -1,8 +1,7 @@
 //
 //  FHBookingConfirmViewController.m
 //  Moonlight (форк FogHub)
-//
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHBookingConfirmViewController.h"
@@ -25,7 +24,7 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
 @property (nonatomic) BOOL insecure;
 @property (nonatomic) BOOL confirmed;
 @property (nonatomic, strong) NSMutableArray<NSArray<NSString *> *> *paramRows;
-@property (nonatomic, strong) NSMutableArray<NSNumber *> *optionKinds;   // 1 = PIN, 2 = use_bonus, 3 = insecure
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *optionKinds;
 @end
 
 @implementation FHBookingConfirmViewController
@@ -81,8 +80,6 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
         if (cb) cb();
     }];
 }
-
-#pragma mark - UITextFieldDelegate
 
 - (BOOL)textField:(UITextField *)textField shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString *)string {
     if (textField != self.pinField) return YES;
@@ -168,8 +165,6 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
         [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:FHBookSectionParams] withRowAnimation:UITableViewRowAnimationNone];
     }
 }
-
-#pragma mark - UITableView
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return FHBookSectionCount;

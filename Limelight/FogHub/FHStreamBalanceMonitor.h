@@ -2,15 +2,14 @@
 //  FHStreamBalanceMonitor.h
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
-/// Монитор остатка времени активной сессии FogHub во время стрима.
-/// Использует только read-only GET-методы FHClient и вызывает warningHandler на main queue.
+/// Делает только GET-запросы через FHClient и вызывает warningHandler на главной очереди.
 @interface FHStreamBalanceMonitor : NSObject
 
 @property (nonatomic, readonly, getter=isRunning) BOOL running;

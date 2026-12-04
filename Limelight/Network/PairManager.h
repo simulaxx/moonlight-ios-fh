@@ -16,8 +16,7 @@
 - (void) alreadyPaired;
 
 @optional
-// Форк FogHub: вызывается в потоке сопряжения прямо перед блокирующим запросом getservercert.
-// С этого момента хост ждёт ввода PIN, и FogHub может отправлять бронь.
+// Вызывается в потоке сопряжения перед блокирующим запросом getservercert: с этого момента хост ждёт PIN.
 - (void) pairRequestWillSend;
 
 @end

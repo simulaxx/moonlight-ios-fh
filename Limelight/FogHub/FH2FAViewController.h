@@ -1,9 +1,7 @@
 //
 //  FH2FAViewController.h
 //  Moonlight (форк FogHub)
-//
-//  Экран ввода одноразового кода 2FA из Telegram или VK:
-//  таймер срока действия (5 минут), счётчик попыток и обработка HTTP 429.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import <UIKit/UIKit.h>

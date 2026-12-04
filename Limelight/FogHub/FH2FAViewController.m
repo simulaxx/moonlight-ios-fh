@@ -1,6 +1,7 @@
 //
 //  FH2FAViewController.m
 //  Moonlight (форк FogHub)
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FH2FAViewController.h"

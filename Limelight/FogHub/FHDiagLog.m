@@ -2,7 +2,7 @@
 //  FHDiagLog.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHDiagLog.h"
@@ -10,7 +10,7 @@
 
 static NSMutableSet<NSString *> *sSecrets;
 static NSObject *sSecretsLock;
-// Ключ очереди, чтобы flush/clear не делали dispatch_sync сами на себя (см. writeNowOnIoQueue).
+// Ключ очереди, чтобы flush и clear не вызывали dispatch_sync с самой ioQueue.
 static char kFHDiagLogQueueKey;
 
 static NSString *Replace(NSString *s, NSString *pattern, NSString *tmpl) {
@@ -62,7 +62,7 @@ static id RedactJSONObject(id obj) {
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *items;
 @property (nonatomic) BOOL writeScheduled;
 @property (nonatomic, strong) dispatch_queue_t ioQueue;
-/// Внутренняя запись: вызывать только на ioQueue, без dispatch_sync, иначе самодедлок.
+/// Вызывать только на ioQueue.
 - (void)writeNowOnIoQueue;
 @end
 
@@ -127,7 +127,7 @@ static id RedactJSONObject(id obj) {
     }
     __weak FHDiagLog *weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), self.ioQueue, ^{
-        // Уже на ioQueue: вызываем внутреннюю запись напрямую, без flush (там dispatch_sync).
+        // Уже на ioQueue: пишем напрямую без flush, чтобы избежать дедлока.
         FHDiagLog *s = weakSelf;
         if (!s) return;
         [s writeNowOnIoQueue];
@@ -142,7 +142,6 @@ static id RedactJSONObject(id obj) {
     [u setResourceValue:@YES forKey:NSURLIsExcludedFromBackupKey error:nil];
 }
 
-/// Копирует элементы и пишет снимок. Вызывать только уже будучи на ioQueue.
 - (void)writeNowOnIoQueue {
     NSArray *copy;
     @synchronized (self) { copy = [self.items copy]; self.writeScheduled = NO; }
@@ -150,8 +149,7 @@ static id RedactJSONObject(id obj) {
 }
 
 - (void)flush {
-    // Безопасно с любого потока: если уже на ioQueue, пишем напрямую, иначе sync-семантика
-    // (нужна, например, экспорту) через dispatch_sync с другого потока.
+    // При вызове с ioQueue пишем напрямую; с другого потока ждём записи через dispatch_sync.
     if (dispatch_get_specific(&kFHDiagLogQueueKey)) {
         [self writeNowOnIoQueue];
         return;
@@ -187,8 +185,6 @@ static id RedactJSONObject(id obj) {
     return out;
 }
 
-#pragma mark - Маскирование
-
 + (void)addSecret:(NSString *)secret {
     if (secret.length == 0) return;
     @synchronized (sSecretsLock) { [sSecrets addObject:secret]; }
@@ -196,17 +192,13 @@ static id RedactJSONObject(id obj) {
 
 + (NSString *)mask:(NSString *)text {
     NSString *s = text ?: @"";
-    // Заголовки и Bearer-токены API
     s = Replace(s, @"(Authorization\\s*:\\s*Bearer\\s+)[^\\s\"'\\n,;]+", @"$1***");
     s = Replace(s, @"(Authorization\\s*:\\s*)[^\\s\"'\\n,;]+", @"$1***");
     s = Replace(s, @"\\b(Bearer\\s+)[A-Za-z0-9._\\-+=:/]+", @"$1***");
-    // Поля JSON (token, two_factor_token, password, secret, code, pin, login, username, email, authorization, url_moonlight)
     s = Replace(s, @"(\"[^\"]*(?:authorization|token|password|secret|email|api_key)[^\"]*\"\\s*:\\s*)\"(?:[^\"\\\\]|\\\\.)*\"", @"$1\"***\"");
     s = Replace(s, @"(\"(?:code|pin|login|username|user_login|pin_code|2fa_code|url_moonlight|moonlight_url)\"\\s*:\\s*)\"(?:[^\"\\\\]|\\\\.)*\"", @"$1\"***\"");
     s = Replace(s, @"(\"(?:code|pin|two_factor_token|token|password)\"\\s*:\\s*)\\d+", @"$1\"***\"");
-    // Query-параметры с секретами
     s = Replace(s, @"([?&](?:token|access_token|refresh_token|two_factor_token|secret|password|code|pin|login|username|email)=)[^&\\s\"']+", @"$1***");
-    // Токены и данные входа в HTML, JS, заголовках и параметрах форм
     s = Replace(s, @"(name=\"_csrf\"\\s+value=\")[^\"]*", @"$1***");
     s = Replace(s, @"(<meta name=\"csrf-token\" content=\")[^\"]*", @"$1***");
     s = Replace(s, @"(name=\"moonlight_url\"[^>]*value=\")[^\"]*", @"$1***");
@@ -215,7 +207,6 @@ static id RedactJSONObject(id obj) {
     s = Replace(s, @"\\b(_csrf|_identity|PHPSESSID|csrf-token)=([^&;\\s,\"]+)", @"$1=***");
     s = Replace(s, @"(LoginForm\\[(?:username|password)\\]=)[^&\\s]*", @"$1***");
     s = Replace(s, @"(name=\"LoginForm\\[(?:username|password)\\]\"[^>]*value=\")[^\"]*", @"$1***");
-    // Идентификаторы пользователя на страницах сайта
     s = Replace(s, @"(Выход\\s*\\()[^)]*\\)", @"$1***)");
     s = Replace(s, @"[A-Z0-9._%+-]+@[A-Z0-9.-]+\\.[A-Z]{2,}", @"***@***");
     s = Replace(s, @"(/users/)[^/\\s\"]+", @"$1***");
@@ -299,7 +290,7 @@ static id RedactJSONObject(id obj) {
     NSRange main = [s rangeOfString:@"<main"];
     if (main.location != NSNotFound) s = [s substringFromIndex:main.location];
     s = Replace(s, @"<script.*?</script>|<style.*?</style>|<svg.*?</svg>", @"");
-    s = [self mask:s];   // Маскируем до сжатия пробелов и снятия тегов, чтобы шаблоны продолжали совпадать
+    s = [self mask:s];   // Маскируем до снятия тегов и сжатия пробелов, иначе шаблоны секретов не сработают.
     s = Replace(s, @"<[^>]+>", @" ");
     s = Replace(s, @"\\s+", @" ");
     if (s.length > limit) s = [[s substringToIndex:limit] stringByAppendingString:@" …[обрезано]"];

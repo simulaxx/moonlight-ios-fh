@@ -8,6 +8,7 @@
 @import ImageIO;
 
 #import "MainFrameViewController.h"
+#import "AppDelegate.h"
 #import "CryptoManager.h"
 #import "HttpManager.h"
 #import "Connection.h"
@@ -27,7 +28,6 @@
 #import "IdManager.h"
 #import "ConnectionHelper.h"
 #if !TARGET_OS_TV
-// Форк FogHub
 #import "FHViewController.h"
 #import "FHActions.h"
 #import "FHClient.h"
@@ -71,6 +71,9 @@
 #else
     UIBarButtonItem* _fogHubButton;
     UIBarButtonItem* _upButtonStrong;   // Аутлет _upButton слабый; держим сильную ссылку, пока кнопка убрана с панели
+    FHSession* _activeFogHubSession;
+    NSUInteger _fogHubSessionToken;
+    BOOL _isFogHubHostSession;
 #endif
 }
 static NSMutableSet* hostList;
@@ -119,15 +122,12 @@ static NSMutableSet* hostList;
             }];
         }]];
 #if !TARGET_OS_TV
-        // Форк FogHub: если этот хост принадлежит FogHub, предлагаем бронь с текущим PIN сопряжения.
-        // Бронь всё равно запускается только после подтверждения пользователя.
+        // Предлагаем бронь по текущему PIN сопряжения; запрос уйдёт только после подтверждения.
         NSInteger fhPcId = [[FHClient shared] pcIdForMoonlightAddress:self->_selectedHost.activeAddress];
         if (fhPcId == 0) fhPcId = [[FHClient shared] pcIdForMoonlightAddress:self->_selectedHost.address];
         if (fhPcId > 0) {
             [self->_pairAlert addAction:[UIAlertAction actionWithTitle:@"FogHub: забронировать с этим PIN…" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
-                // Сопряжение остаётся ждать в фоне и завершится, когда FogHub передаст PIN на ПК.
-                // Сразу сбрасываем _pairAlert, ждём закрытия алерта, затем убираем _loadingFrame
-                // и открываем FogHub от MainFrameViewController.
+                // Сопряжение ждёт в фоне, пока FogHub передаст PIN на ПК. Закрываем диалог, убираем спиннер и открываем FogHub.
                 self->_pairAlert = nil;
                 self->_pairDeferredToFogHub = YES;
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -204,13 +204,11 @@ static NSMutableSet* hostList;
     });
 }
 
-// Форк FogHub: в оригинале заголовок правой кнопки («Select New Host») сбрасывался в nil, когда хост не выбран.
-// На iOS 26 (Liquid Glass) кнопка без текста остаётся видимой и нажимаемой подложкой, поэтому убираем её с панели,
-// оставляя справа кнопку FogHub.
+// На iOS 26 пустая кнопка остаётся видимой подложкой, поэтому убираем «Select New Host» с панели.
 - (void)rebuildRightBarItems:(BOOL)showUpButton {
 #if !TARGET_OS_TV
     NSMutableArray* items = [NSMutableArray array];
-    if (_fogHubButton != nil) [items addObject:_fogHubButton];   // Первый элемент отображается самым правым
+    if (_fogHubButton != nil) [items addObject:_fogHubButton];
     if (showUpButton && _upButtonStrong != nil) [items addObject:_upButtonStrong];
     self.navigationItem.rightBarButtonItems = items;
 #endif
@@ -263,6 +261,9 @@ static NSMutableSet* hostList;
             
             [self updateAppsForHost:host];
             [self hideLoadingFrame: nil];
+#if !TARGET_OS_TV
+            [self refreshActiveFogHubSession];
+#endif
         });
     }
     Log(LOG_I, @"Using cached app list: %d", usingCachedAppList);
@@ -306,6 +307,11 @@ static NSMutableSet* hostList;
                 [self->_appManager stopRetrieving];
                 [self->_appManager retrieveAssetsFromHost:host];
                 [self hideLoadingFrame: nil];
+#if !TARGET_OS_TV
+                if (!usingCachedAppList) {
+                    [self refreshActiveFogHubSession];
+                }
+#endif
             });
         }
     });
@@ -400,12 +406,23 @@ static NSMutableSet* hostList;
     _showHiddenApps = NO;
     _selectedHost = nil;
     _sortedAppList = nil;
+#if !TARGET_OS_TV
+    _fogHubSessionToken++;
+    _activeFogHubSession = nil;
+    _isFogHubHostSession = NO;
+#endif
     
     [self updateTitle];
     [self disableUpButton];
     
     [self.collectionView reloadData];
+#if !TARGET_OS_TV
+    if (@available(iOS 11.0, *)) {
+        [self.collectionView setContentOffset:CGPointMake(-self.collectionView.adjustedContentInset.left, -self.collectionView.adjustedContentInset.top) animated:NO];
+    }
+#endif
     [self.view addSubview:hostScrollView];
+    [self layoutHostScrollView];
 }
 
 - (void) receivedAssetForApp:(TemporaryApp*)app {
@@ -438,6 +455,13 @@ static NSMutableSet* hostList;
     }
     
     Log(LOG_D, @"Clicked host: %@", host.name);
+#if !TARGET_OS_TV
+    if (_selectedHost != host) {
+        _fogHubSessionToken++;
+        _activeFogHubSession = nil;
+        _isFogHubHostSession = NO;
+    }
+#endif
     _selectedHost = host;
     [self updateTitle];
     [self enableUpButton];
@@ -460,15 +484,12 @@ static NSMutableSet* hostList;
     
     [self showLoadingFrame: ^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            // Wait for the PC's status to be known, но не дольше 15 секунд,
-            // иначе вечный спиннер при остановленном discovery.
+            // Ограничиваем ожидание 15 секундами, иначе при остановленном discovery спиннер зависнет.
             int waitedSeconds = 0;
             while (host.state == StateUnknown && waitedSeconds++ < 15) {
                 sleep(1);
             }
             
-            // Don't bother polling if the server is already offline
-            // (или так и не озвучился за отведённое время, тоже считаем офлайн)
             if (host.state == StateOffline || host.state == StateUnknown) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     [self hideLoadingFrame:^{
@@ -680,7 +701,6 @@ static NSMutableSet* hostList;
     [[self activeViewController] presentViewController:alertController animated:YES completion:nil];
 }
 
-// Общий путь для ручного добавления хоста и кнопки «Добавить в Moonlight» из FogHub.
 - (void) addHostWithAddress:(NSString*)hostAddress {
     [self showLoadingFrame:^{
         dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
@@ -1041,7 +1061,61 @@ static NSMutableSet* hostList;
         if (self.view.safeAreaInsets.left >= 20 || self.view.safeAreaInsets.right >= 20) {
             view.contentInset = UIEdgeInsetsMake(0, 20, 0, 20);
         }
+#if !TARGET_OS_TV
+        else {
+            view.contentInset = UIEdgeInsetsZero;
+        }
+#endif
     }
+}
+
+- (void)layoutHostScrollView {
+#if !TARGET_OS_TV
+    if (hostScrollView == nil) {
+        return;
+    }
+    CGFloat top = self.navigationController.navigationBar.frame.origin.y + self.navigationController.navigationBar.frame.size.height;
+    if (@available(iOS 11.0, *)) {
+        top = MAX(top, self.view.safeAreaInsets.top);
+    }
+    CGRect frame = CGRectMake(0, top, self.view.bounds.size.width, self.view.bounds.size.height / 2);
+    if (CGRectEqualToRect(frame, hostScrollView.frame)) {
+        return;
+    }
+    hostScrollView.frame = frame;
+    if (hostScrollView.superview != nil) {
+        [self updateHosts];
+    }
+#endif
+}
+
+- (void)updateRevealDrawerWidth {
+#if !TARGET_OS_TV
+    SWRevealViewController* reveal = self.revealViewController;
+    if (reveal == nil) {
+        return;
+    }
+    CGFloat containerWidth = reveal.view.bounds.size.width;
+    if (containerWidth <= 0) {
+        containerWidth = self.view.bounds.size.width;
+    }
+    if (containerWidth <= 0) {
+        return;
+    }
+    if (containerWidth < 570.0) {
+        reveal.rearViewRevealWidth = containerWidth;
+        reveal.rearViewRevealOverdraw = 0.0f;
+    } else {
+        reveal.rearViewRevealWidth = 510.0f;
+        reveal.rearViewRevealOverdraw = 60.0f;
+    }
+#endif
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self updateRevealDrawerWidth];
+    [self layoutHostScrollView];
 }
 
 // Adjust the subviews for the safe area on the iPhone X.
@@ -1057,7 +1131,170 @@ static NSMutableSet* hostList;
     [FHViewController presentFrom:self];
 }
 
-// Форк FogHub: связка для FHAutoPair (бронь и сопряжение в одно нажатие).
+// На iOS 13+ цвет панели задаётся через UINavigationBarAppearance.
+- (void)applyFogHubNavigationBarAppearance {
+    UINavigationBar* bar = self.navigationController.navigationBar;
+    if (bar == nil) {
+        return;
+    }
+    if (@available(iOS 13.0, *)) {
+        UINavigationBarAppearance* appearance = [[UINavigationBarAppearance alloc] init];
+        [appearance configureWithOpaqueBackground];
+        appearance.backgroundColor = self.view.backgroundColor ?: [UIColor darkGrayColor];
+        appearance.shadowColor = [UIColor clearColor];
+        appearance.titleTextAttributes = @{NSForegroundColorAttributeName: [UIColor whiteColor]};
+        bar.standardAppearance = appearance;
+        bar.scrollEdgeAppearance = appearance;
+        bar.compactAppearance = appearance;
+        if (@available(iOS 15.0, *)) {
+            bar.compactScrollEdgeAppearance = appearance;
+        }
+    }
+    else {
+        bar.barTintColor = self.view.backgroundColor;
+    }
+}
+
+- (NSArray<NSString*>*)fogHubAddressesForHost:(TemporaryHost*)host {
+    NSMutableArray<NSString*>* result = [NSMutableArray array];
+    NSArray* candidates = @[host.activeAddress ?: @"", host.address ?: @"", host.externalAddress ?: @"",
+                            host.localAddress ?: @"", host.ipv6Address ?: @""];
+    for (NSString* addr in candidates) {
+        if (addr.length > 0 && ![result containsObject:addr]) {
+            [result addObject:addr];
+        }
+    }
+    return result;
+}
+
+// Только GET: проверяем активную сессию FogHub, чтобы показать карточку завершения.
+- (void)refreshActiveFogHubSession {
+    TemporaryHost* host = _selectedHost;
+    if (host == nil || ![FHClient shared].hasStoredAuth) {
+        return;
+    }
+    NSArray<NSString*>* addresses = [self fogHubAddressesForHost:host];
+    if (addresses.count == 0) {
+        return;
+    }
+    NSUInteger token = ++_fogHubSessionToken;
+    __weak MainFrameViewController* weakSelf = self;
+    [[FHClient shared] resolveActiveSessionForHostAddresses:addresses completion:^(FHSession * _Nullable session) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MainFrameViewController* strongSelf = weakSelf;
+            if (strongSelf == nil || token != strongSelf->_fogHubSessionToken || strongSelf->_selectedHost != host) {
+                return;
+            }
+            FHSession* active = (session != nil && session.sessionId > 0) ? session : nil;
+            FHSession* previous = strongSelf->_activeFogHubSession;
+            BOOL changed = (active == nil) != (previous == nil) ||
+                           (active != nil && previous != nil && active.sessionId != previous.sessionId);
+            strongSelf->_activeFogHubSession = active;
+            if (changed) {
+                if (strongSelf->_sortedAppList != nil) {
+                    [strongSelf updateAppsForHost:host];
+                } else {
+                    [strongSelf.collectionView reloadData];
+                }
+            }
+        });
+    }];
+}
+
+// Apollo отдаёт встроенную запись как «Virtual Display» (картинка virtual_desktop.png), Sunshine — «Desktop».
+// Сравниваем по имени без регистра, диакритики и разделителей.
+static BOOL FHIsDesktopApp(TemporaryApp* app) {
+    NSString* folded = [app.name stringByFoldingWithOptions:NSCaseInsensitiveSearch | NSDiacriticInsensitiveSearch | NSWidthInsensitiveSearch
+                                                     locale:nil];
+    if (folded.length == 0) {
+        return NO;
+    }
+    NSCharacterSet* separators = [[NSCharacterSet alphanumericCharacterSet] invertedSet];
+    NSString* key = [[folded componentsSeparatedByCharactersInSet:separators] componentsJoinedByString:@""];
+    for (NSString* marker in @[@"desktop", @"рабочийстол", @"virtualdisplay", @"virtualmonitor"]) {
+        if ([key containsString:marker]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)isFogHubHost:(TemporaryHost*)host {
+    if (host == nil) {
+        return NO;
+    }
+    if ((_activeFogHubSession != nil || _isFogHubHostSession) && host == _selectedHost) {
+        return YES;
+    }
+    for (NSString* addr in [self fogHubAddressesForHost:host]) {
+        if ([[FHClient shared] pcIdForMoonlightAddress:addr] > 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)hasActiveFogHubSessionForSelectedHost {
+    return _selectedHost != nil && _activeFogHubSession != nil;
+}
+
+- (BOOL)showsFogHubEndSessionCard {
+    return [self hasActiveFogHubSessionForSelectedHost] && _sortedAppList != nil;
+}
+
+- (UIView*)fogHubEndSessionCardWithSize:(CGSize)size {
+    UIView* card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, size.width, size.height)];
+    card.backgroundColor = [UIColor colorWithRed:0.55 green:0.12 blue:0.12 alpha:1.0];
+    card.clipsToBounds = YES;
+    card.isAccessibilityElement = YES;
+    card.accessibilityLabel = @"Завершить сессию FogHub";
+    card.accessibilityTraits = UIAccessibilityTraitButton;
+
+    CGFloat iconSide = size.width / 2.5;
+    UIImageView* icon = [[UIImageView alloc] initWithFrame:CGRectMake((size.width - iconSide) / 2, size.height * 0.2, iconSide, iconSide)];
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    icon.tintColor = [UIColor whiteColor];
+    if (@available(iOS 13.0, *)) {
+        icon.image = [UIImage systemImageNamed:@"power"];
+    }
+    [card addSubview:icon];
+
+    CGFloat padding = 4;
+    CGFloat labelY = CGRectGetMaxY(icon.frame) + padding;
+    UILabel* label = [[UILabel alloc] initWithFrame:CGRectMake(padding, labelY, size.width - 2 * padding, size.height - labelY - padding)];
+    label.text = @"Завершить сессию";
+    label.textColor = [UIColor whiteColor];
+    label.textAlignment = NSTextAlignmentCenter;
+    label.numberOfLines = 2;
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = 0.7;
+    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [card addSubview:label];
+
+    UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(fogHubEndSessionCardTapped:)];
+    [card addGestureRecognizer:tap];
+    return card;
+}
+
+// Запрос session/close идёт без автоповтора и только после подтверждения в confirmCloseSession.
+- (void)fogHubEndSessionCardTapped:(UITapGestureRecognizer*)recognizer {
+    FHSession* session = _activeFogHubSession;
+    if (session == nil) {
+        return;
+    }
+    NSInteger sessionId = session.sessionId;
+    __weak MainFrameViewController* weakSelf = self;
+    [FHActions confirmCloseSession:session from:[self activeViewController] completion:^(BOOL ok) {
+        MainFrameViewController* strongSelf = weakSelf;
+        if (strongSelf == nil || !ok) {
+            return;
+        }
+        if (strongSelf->_activeFogHubSession != nil && strongSelf->_activeFogHubSession.sessionId == sessionId) {
+            [strongSelf showHostSelectionView];
+        }
+    }];
+}
+
 - (TemporaryHost*)fhHostForAddress:(NSString*)address {
     @synchronized(hostList) {
         for (TemporaryHost* h in hostList) {
@@ -1074,6 +1311,7 @@ static NSMutableSet* hostList;
     __weak MainFrameViewController* weakMain = self;
     FHMoonlightBridge* bridge = [FHMoonlightBridge shared];
     bridge.clientCert = _clientCert;
+    // Если хост уже сохранён с тем же uuid, discoverHost обновляет его адрес и возвращает nil.
     bridge.discover = ^(NSString* address, void (^done)(TemporaryHost*, NSString*)) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             MainFrameViewController* m = weakMain;
@@ -1087,7 +1325,6 @@ static NSMutableSet* hostList;
                         done(host, nil);
                         return;
                     }
-                    // Если ПК уже известен (совпал uuid), discoverHost обновляет его адрес и возвращает nil.
                     TemporaryHost* existing = [m2 fhHostForAddress:address];
                     if (existing != nil) { done(existing, nil); return; }
                     done(nil, error);
@@ -1095,7 +1332,7 @@ static NSMutableSet* hostList;
             }];
         });
     };
-    bridge.pauseDiscovery = ^{   // Блокирующий вызов; FHAutoPair вызывает его вне главного потока
+    bridge.pauseDiscovery = ^{   // Вызывается вне главного потока и ждёт остановки discovery.
         MainFrameViewController* m = weakMain;
         if (m == nil) return;
         @synchronized(m) {
@@ -1133,8 +1370,7 @@ static NSMutableSet* hostList;
             [m showHostSelectionView];
         }
     };
-    // Открывает список приложений ПК прямо из FogHub: закрываем весь стек модальных экранов FogHub от корня окна,
-    // чтобы экран списка приложений не оказался скрытым под листом FogHub, и запускаем явный запрос serverinfo.
+    // Закрываем весь модальный стек FogHub от корня окна, чтобы список приложений не оказался под ним.
     bridge.openHost = ^(TemporaryHost* host) {
         MainFrameViewController* m = weakMain;
         if (m == nil || host == nil) return;
@@ -1165,6 +1401,7 @@ static NSMutableSet* hostList;
     if (host == nil) return;
     Log(LOG_D, @"Opening FogHub host: %@", host.name);
     _selectedHost = host;
+    _isFogHubHostSession = YES;
     [self updateTitle];
     [self enableUpButton];
     [self disableNavigation];
@@ -1241,10 +1478,9 @@ static NSMutableSet* hostList;
     [_upButtonStrong setTarget:self];
     [_upButtonStrong setAction:@selector(showHostSelectionView)];
     
-    // Форк FogHub: кнопка входа на экран FogHub (список ПК, бронь, баланс, сессии)
     _fogHubButton = [[UIBarButtonItem alloc] initWithTitle:@"FogHub" style:UIBarButtonItemStylePlain target:self action:@selector(showFogHub)];
     _fogHubButton.accessibilityLabel = @"FogHub: облачные ПК";
-    [self disableUpButton];   // Сразу собирает правые кнопки панели: [FogHub] (+ «Select New Host» при открытом хосте)
+    [self disableUpButton];
     [self setUpFogHubBridge];
     __weak MainFrameViewController* weakMain = self;
     [FHActions setAddHostHandler:^(NSString* address) {
@@ -1275,6 +1511,7 @@ static NSMutableSet* hostList;
     // Disable bounce-back on reveal VC otherwise the settings will snap closed
     // if the user drags all the way off the screen opposite the settings pane.
     self.revealViewController.bounceBackOnOverdraw = NO;
+    [self updateRevealDrawerWidth];
 #else
     // The settings button will direct the user into the Settings app on tvOS
     [_settingsButton setTarget:self];
@@ -1448,6 +1685,9 @@ static NSMutableSet* hostList;
     UIImage* fakeImage = [[UIImage alloc] init];
     [self.navigationController.navigationBar setShadowImage:fakeImage];
     [self.navigationController.navigationBar setBackgroundImage:fakeImage forBarPosition:UIBarPositionAny barMetrics:UIBarMetricsDefault];
+#if !TARGET_OS_TV
+    [self applyFogHubNavigationBarAppearance];
+#endif
     
     // Check for a pending shortcut action when appearing
     [self handlePendingShortcutAction];
@@ -1466,6 +1706,9 @@ static NSMutableSet* hostList;
 - (void)viewWillAppear:(BOOL)animated
 {
     [super viewWillAppear:animated];
+#if !TARGET_OS_TV
+    [self applyFogHubNavigationBarAppearance];
+#endif
     
     // We can get here on home press while streaming
     // since the stream view segues to us just before
@@ -1688,11 +1931,17 @@ static NSMutableSet* hostList;
     
     _sortedAppList = [host.appList allObjects];
     _sortedAppList = [_sortedAppList sortedArrayUsingSelector:@selector(compareName:)];
-    
-    if (!_showHiddenApps) {
+
+#if !TARGET_OS_TV
+    // То же условие, что и у карточки «Завершить сессию»: только при активной сессии FogHub.
+    BOOL hideDesktop = [self hasActiveFogHubSessionForSelectedHost];
+#else
+    BOOL hideDesktop = NO;
+#endif
+    if (!_showHiddenApps || hideDesktop) {
         NSMutableArray* visibleAppList = [NSMutableArray array];
         for (TemporaryApp* app in _sortedAppList) {
-            if (!app.hidden) {
+            if ((_showHiddenApps || !app.hidden) && (!hideDesktop || !FHIsDesktopApp(app))) {
                 [visibleAppList addObject:app];
             }
         }
@@ -1706,7 +1955,26 @@ static NSMutableSet* hostList;
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
     UICollectionViewCell* cell = [collectionView dequeueReusableCellWithReuseIdentifier:@"AppCell" forIndexPath:indexPath];
     
-    TemporaryApp* app = _sortedAppList[indexPath.row];
+#if !TARGET_OS_TV
+    if ([self showsFogHubEndSessionCard] && indexPath.row == 0) {
+        [cell.subviews.firstObject removeFromSuperview]; // Remove a view that was previously added
+        [cell addSubview:[self fogHubEndSessionCardWithSize:cell.bounds.size]];
+        UIBezierPath *cardShadowPath = [UIBezierPath bezierPathWithRect:cell.bounds];
+        cell.layer.masksToBounds = NO;
+        cell.layer.shadowColor = [UIColor blackColor].CGColor;
+        cell.layer.shadowOffset = CGSizeMake(1.0f, 5.0f);
+        cell.layer.shadowOpacity = 0.5f;
+        cell.layer.shadowPath = cardShadowPath.CGPath;
+        cell.layer.borderWidth = 1;
+        cell.layer.borderColor = [[UIColor colorWithRed:0 green:0 blue:0 alpha:0.3f] CGColor];
+        cell.exclusiveTouch = YES;
+        return cell;
+    }
+    NSInteger appIndex = indexPath.row - ([self showsFogHubEndSessionCard] ? 1 : 0);
+#else
+    NSInteger appIndex = indexPath.row;
+#endif
+    TemporaryApp* app = _sortedAppList[appIndex];
     UIAppView* appView = [[UIAppView alloc] initWithApp:app cache:_boxArtCache andCallback:self];
     
     if (appView.bounds.size.width > 10.0) {
@@ -1741,7 +2009,11 @@ static NSMutableSet* hostList;
 
 - (NSInteger)collectionView:(UICollectionView *)collectionView numberOfItemsInSection:(NSInteger)section {
     if (_selectedHost != nil && _sortedAppList != nil) {
+#if !TARGET_OS_TV
+        return _sortedAppList.count + ([self showsFogHubEndSessionCard] ? 1 : 0);
+#else
         return _sortedAppList.count;
+#endif
     }
     else {
         return 0;

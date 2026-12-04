@@ -9,13 +9,27 @@
 #import "SettingsViewController.h"
 #import "TemporarySettings.h"
 #import "DataManager.h"
+#if !TARGET_OS_TV
+#import "SWRevealViewController.h"
+#endif
 
 #import <VideoToolbox/VideoToolbox.h>
 #import <AVFoundation/AVFoundation.h>
 
+@interface SettingsViewController () <UIScrollViewDelegate>
+@end
+
 @implementation SettingsViewController {
     NSInteger _bitrate;
     NSInteger _lastSelectedResolutionIndex;
+    NSArray<UIView *> *_orderedSettingsViews;
+    UIView *_headerView;
+    UILabel *_headerTitleLabel;
+    UIButton *_closeButton;
+    UIView *_headerSeparator;
+    UILabel *_resTitleLabel;
+    UILabel *_resValueLabel;
+    CGFloat _lastLaidOutWidth;
 }
 
 @dynamic overrideUserInterfaceStyle;
@@ -67,48 +81,185 @@ CGSize resolutionTable[RESOLUTION_TABLE_SIZE];
     return i - 1;
 }
 
-// This view is rooted at a ScrollView. To make it scrollable,
-// we'll update content size here.
--(void)viewDidLayoutSubviews {
-    CGFloat highestViewY = 0;
-    
-    // Enumerate the scroll view's subviews looking for the
-    // highest view Y value to set our scroll view's content
-    // size.
-    for (UIView* view in self.scrollView.subviews) {
-        // UIScrollViews have 2 default child views
-        // which represent the horizontal and vertical scrolling
-        // indicators. Ignore any views we don't recognize.
-        if (![view isKindOfClass:[UILabel class]] &&
-            ![view isKindOfClass:[UISegmentedControl class]] &&
-            ![view isKindOfClass:[UISlider class]]) {
-            continue;
-        }
-        
-        CGFloat currentViewY = view.frame.origin.y + view.frame.size.height;
-        if (currentViewY > highestViewY) {
-            highestViewY = currentViewY;
-        }
-    }
-    
-    // Add a bit of padding so the view doesn't end right at the button of the display
-    self.scrollView.contentSize = CGSizeMake(self.scrollView.contentSize.width,
-                                             highestViewY + 20);
-}
-
-// Adjust the subviews for the safe area on the iPhone X.
-- (void)viewSafeAreaInsetsDidChange {
-    [super viewSafeAreaInsetsDidChange];
-    
-    if (@available(iOS 11.0, *)) {
-        for (UIView* view in self.view.subviews) {
-            // HACK: The official safe area is much too large for our purposes
-            // so we'll just use the presence of any safe area to indicate we should
-            // pad by 20.
-            if (self.view.safeAreaInsets.left >= 20 || self.view.safeAreaInsets.right >= 20) {
-                view.frame = CGRectMake(view.frame.origin.x + 20, view.frame.origin.y, view.frame.size.width, view.frame.size.height);
+// В портрете iPhone ширина панели равна ширине экрана, иначе 510 pt.
+- (CGFloat)visibleDrawerWidth {
+    CGFloat w = self.scrollView.bounds.size.width;
+#if !TARGET_OS_TV
+    SWRevealViewController *reveal = self.revealViewController;
+    if (reveal != nil) {
+        CGFloat containerWidth = reveal.view.bounds.size.width;
+        if (containerWidth > 0) {
+            CGFloat targetRevealWidth = (containerWidth < 570.0) ? containerWidth : 510.0f;
+            CGFloat targetOverdraw = (containerWidth < 570.0) ? 0.0f : 60.0f;
+            if (fabs(reveal.rearViewRevealWidth - targetRevealWidth) > 0.5 ||
+                fabs(reveal.rearViewRevealOverdraw - targetOverdraw) > 0.5) {
+                reveal.rearViewRevealWidth = targetRevealWidth;
+                reveal.rearViewRevealOverdraw = targetOverdraw;
+                [reveal.view setNeedsLayout];
+            }
+            if (w <= 0 || w > targetRevealWidth) {
+                w = targetRevealWidth;
             }
         }
+    }
+#endif
+    return MAX(w, 280.0);
+}
+
+- (void)fitSegmentedControl:(UISegmentedControl *)seg toWidth:(CGFloat)maxWidth {
+    if (seg.numberOfSegments == 0) {
+        return;
+    }
+    BOOL multiOrLong = (seg.numberOfSegments > 2 ||
+                        seg == self.touchModeSelector ||
+                        seg == self.framePacingSelector ||
+                        seg == self.hdrSelector);
+    seg.apportionsSegmentWidthsByContent = multiOrLong;
+
+    NSArray<NSNumber *> *sizes = @[@13.0, @12.0, @11.0, @10.0, @9.0];
+    for (NSNumber *sz in sizes) {
+        UIFont *font = [UIFont systemFontOfSize:sz.doubleValue weight:UIFontWeightMedium];
+        [seg setTitleTextAttributes:@{NSFontAttributeName: font} forState:UIControlStateNormal];
+        [seg setTitleTextAttributes:@{NSFontAttributeName: font} forState:UIControlStateSelected];
+        [seg invalidateIntrinsicContentSize];
+        CGSize intrinsic = seg.intrinsicContentSize;
+        if (intrinsic.width <= maxWidth) {
+            break;
+        }
+    }
+}
+
+- (CGFloat)layoutResolutionDisplayViewForWidth:(CGFloat)contentWidth originX:(CGFloat)originX originY:(CGFloat)originY {
+    if (!self.resolutionDisplayView || !_resTitleLabel || !_resValueLabel) {
+        return 35.0;
+    }
+    CGFloat padding = 10.0;
+    CGFloat innerWidth = MAX(100.0, contentWidth - 2.0 * padding);
+    CGSize valueSize = [_resValueLabel sizeThatFits:CGSizeMake(innerWidth, CGFLOAT_MAX)];
+    CGFloat availableTitleWidth = innerWidth - valueSize.width - 8.0;
+
+    if (availableTitleWidth >= 120.0) {
+        CGSize titleSize = [_resTitleLabel sizeThatFits:CGSizeMake(availableTitleWidth, CGFLOAT_MAX)];
+        CGFloat rowHeight = MAX(35.0, ceil(MAX(titleSize.height, valueSize.height)) + 12.0);
+        self.resolutionDisplayView.frame = CGRectIntegral(CGRectMake(originX, originY, contentWidth, rowHeight));
+        _resTitleLabel.frame = CGRectIntegral(CGRectMake(padding, (rowHeight - titleSize.height) / 2.0, availableTitleWidth, titleSize.height));
+        _resValueLabel.textAlignment = NSTextAlignmentRight;
+        _resValueLabel.frame = CGRectIntegral(CGRectMake(contentWidth - padding - valueSize.width, (rowHeight - valueSize.height) / 2.0, valueSize.width, valueSize.height));
+        return rowHeight;
+    }
+
+    CGSize titleSize = [_resTitleLabel sizeThatFits:CGSizeMake(innerWidth, CGFLOAT_MAX)];
+    CGFloat rowHeight = ceil(titleSize.height + valueSize.height) + 18.0;
+    self.resolutionDisplayView.frame = CGRectIntegral(CGRectMake(originX, originY, contentWidth, rowHeight));
+    _resTitleLabel.frame = CGRectIntegral(CGRectMake(padding, 6.0, innerWidth, titleSize.height));
+    _resValueLabel.textAlignment = NSTextAlignmentLeft;
+    _resValueLabel.frame = CGRectIntegral(CGRectMake(padding, 10.0 + titleSize.height, innerWidth, valueSize.height));
+    return rowHeight;
+}
+
+- (void)positionHeaderBarForVisibleWidth:(CGFloat)visibleWidth leftInset:(CGFloat)leftInset rightInset:(CGFloat)rightInset {
+    if (!_headerView) return;
+    CGFloat safeTop = 0.0;
+    if (@available(iOS 11.0, *)) {
+        safeTop = self.view.safeAreaInsets.top;
+    }
+    CGFloat barBodyHeight = 46.0;
+    CGFloat totalHeaderHeight = safeTop + barBodyHeight;
+    CGFloat yOffset = self.scrollView.contentOffset.y;
+    _headerView.frame = CGRectMake(0.0, yOffset, visibleWidth, totalHeaderHeight);
+
+    CGFloat contentWidth = MAX(120.0, visibleWidth - leftInset - rightInset);
+    CGSize closeSize = [_closeButton sizeThatFits:CGSizeMake(contentWidth, barBodyHeight)];
+    CGFloat closeW = MIN(contentWidth * 0.5, MAX(64.0, ceil(closeSize.width)));
+    CGFloat closeH = MAX(32.0, ceil(closeSize.height));
+    _closeButton.frame = CGRectIntegral(CGRectMake(visibleWidth - rightInset - closeW,
+                                                   safeTop + (barBodyHeight - closeH) / 2.0,
+                                                   closeW,
+                                                   closeH));
+
+    CGFloat titleW = MAX(60.0, contentWidth - closeW - 10.0);
+    _headerTitleLabel.frame = CGRectIntegral(CGRectMake(leftInset,
+                                                        safeTop,
+                                                        titleW,
+                                                        barBodyHeight));
+    _headerSeparator.frame = CGRectMake(0.0, totalHeaderHeight - 0.5, visibleWidth, 0.5);
+    [self.scrollView bringSubviewToFront:_headerView];
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)scrollView {
+    CGFloat visibleWidth = [self visibleDrawerWidth];
+    UIEdgeInsets safe = UIEdgeInsetsZero;
+    if (@available(iOS 11.0, *)) {
+        safe = self.view.safeAreaInsets;
+    }
+    CGFloat leftInset = MAX(safe.left, 16.0);
+    CGFloat rightInset = MAX(safe.right, 16.0);
+    [self positionHeaderBarForVisibleWidth:visibleWidth leftInset:leftInset rightInset:rightInset];
+}
+
+// This view is rooted at a ScrollView. Lay out all controls within safe area width and update contentSize.
+-(void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGFloat visibleWidth = [self visibleDrawerWidth];
+    UIEdgeInsets safe = UIEdgeInsetsZero;
+    if (@available(iOS 11.0, *)) {
+        safe = self.view.safeAreaInsets;
+    }
+    CGFloat leftInset = MAX(safe.left, 16.0);
+    CGFloat rightInset = MAX(safe.right, 16.0);
+    CGFloat contentWidth = MAX(180.0, visibleWidth - leftInset - rightInset);
+
+    [self positionHeaderBarForVisibleWidth:visibleWidth leftInset:leftInset rightInset:rightInset];
+
+    CGFloat y = safe.top + 46.0 + 12.0;
+    for (UIView *view in _orderedSettingsViews) {
+        if ([view isKindOfClass:[UILabel class]]) {
+            UILabel *lbl = (UILabel *)view;
+            lbl.numberOfLines = 0;
+            lbl.lineBreakMode = NSLineBreakByWordWrapping;
+            CGSize fit = [lbl sizeThatFits:CGSizeMake(contentWidth, CGFLOAT_MAX)];
+            CGFloat h = MAX(21.0, ceil(fit.height));
+            lbl.frame = CGRectIntegral(CGRectMake(leftInset, y, contentWidth, h));
+            y += h + 6.0;
+        } else if ([view isKindOfClass:[UISegmentedControl class]]) {
+            UISegmentedControl *seg = (UISegmentedControl *)view;
+            if (fabs(_lastLaidOutWidth - contentWidth) > 0.5) {
+                [self fitSegmentedControl:seg toWidth:contentWidth];
+            }
+            CGFloat h = MAX(31.0, seg.frame.size.height);
+            seg.frame = CGRectIntegral(CGRectMake(leftInset, y, contentWidth, h));
+            y += h + 14.0;
+        } else if ([view isKindOfClass:[UISlider class]]) {
+            CGFloat h = MAX(30.0, view.frame.size.height);
+            view.frame = CGRectIntegral(CGRectMake(leftInset, y, contentWidth, h));
+            y += h + 14.0;
+        } else if (view == self.resolutionDisplayView) {
+            CGFloat h = [self layoutResolutionDisplayViewForWidth:contentWidth originX:leftInset originY:y];
+            y += h + 14.0;
+        }
+    }
+    _lastLaidOutWidth = contentWidth;
+
+    CGFloat bottomPad = MAX(safe.bottom, 20.0);
+    self.scrollView.contentSize = CGSizeMake(visibleWidth, y + bottomPad);
+}
+
+// Adjust layout when safe area changes.
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    [self.view setNeedsLayout];
+}
+
+- (void)closeSettingsTapped {
+    [self saveSettings];
+#if !TARGET_OS_TV
+    if (self.revealViewController != nil) {
+        [self.revealViewController setFrontViewPosition:FrontViewPositionLeft animated:YES];
+        return;
+    }
+#endif
+    if (self.presentingViewController != nil) {
+        [self dismissViewControllerAnimated:YES completion:nil];
     }
 }
 
@@ -133,6 +284,60 @@ BOOL isCustomResolution(CGSize res) {
     if (@available(iOS 13.0, tvOS 13.0, *)) {
         self.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
     }
+
+    NSMutableArray<UIView *> *items = [NSMutableArray array];
+    for (UIView *view in self.scrollView.subviews) {
+        if ([view isKindOfClass:[UILabel class]] ||
+            [view isKindOfClass:[UISegmentedControl class]] ||
+            [view isKindOfClass:[UISlider class]] ||
+            view == self.resolutionDisplayView) {
+            [items addObject:view];
+        }
+    }
+    [items sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        if (a.frame.origin.y != b.frame.origin.y) {
+            return a.frame.origin.y < b.frame.origin.y ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return a.frame.origin.x < b.frame.origin.x ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    _orderedSettingsViews = [items copy];
+
+    self.scrollView.delegate = self;
+    self.scrollView.alwaysBounceHorizontal = NO;
+    self.scrollView.showsHorizontalScrollIndicator = NO;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    self.automaticallyAdjustsScrollViewInsets = NO;
+#pragma clang diagnostic pop
+    if (@available(iOS 11.0, *)) {
+        self.scrollView.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
+    }
+
+    _headerView = [[UIView alloc] initWithFrame:CGRectZero];
+    _headerView.backgroundColor = self.scrollView.backgroundColor ?: [UIColor systemBackgroundColor];
+
+    _headerTitleLabel = [[UILabel alloc] init];
+    _headerTitleLabel.text = @"Настройки";
+    _headerTitleLabel.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
+    _headerTitleLabel.textColor = [UIColor labelColor];
+    [_headerView addSubview:_headerTitleLabel];
+
+    UIButtonConfiguration *closeCfg = [UIButtonConfiguration tintedButtonConfiguration];
+    closeCfg.title = @"Готово";
+    closeCfg.buttonSize = UIButtonConfigurationSizeSmall;
+    closeCfg.cornerStyle = UIButtonConfigurationCornerStyleCapsule;
+    closeCfg.baseForegroundColor = [UIColor whiteColor];
+    closeCfg.baseBackgroundColor = self.resolutionSelector.tintColor ?: [UIColor systemPurpleColor];
+    _closeButton = [UIButton buttonWithConfiguration:closeCfg primaryAction:nil];
+    _closeButton.accessibilityLabel = @"Закрыть настройки";
+    [_closeButton addTarget:self action:@selector(closeSettingsTapped) forControlEvents:UIControlEventTouchUpInside];
+    [_headerView addSubview:_closeButton];
+
+    _headerSeparator = [[UIView alloc] initWithFrame:CGRectZero];
+    _headerSeparator.backgroundColor = [UIColor separatorColor];
+    [_headerView addSubview:_headerSeparator];
+
+    [self.scrollView addSubview:_headerView];
     
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* currentSettings = [dataMan getSettings];
@@ -140,12 +345,23 @@ BOOL isCustomResolution(CGSize res) {
     // Ensure we pick a bitrate that falls exactly onto a slider notch
     _bitrate = bitrateTable[[self getSliderValueForBitrate:[currentSettings.bitrate intValue]]];
 
-    // Get the size of the screen with and without safe area insets
+    // Get the size of the screen with and without safe area insets (always in landscape for streaming)
     UIWindow *window = UIApplication.sharedApplication.windows.firstObject;
-    CGFloat screenScale = window.screen.scale;
-    CGFloat safeAreaWidth = (window.frame.size.width - window.safeAreaInsets.left - window.safeAreaInsets.right) * screenScale;
-    CGFloat fullScreenWidth = window.frame.size.width * screenScale;
-    CGFloat fullScreenHeight = window.frame.size.height * screenScale;
+    CGRect windowBounds = window != nil ? window.bounds : [UIScreen mainScreen].bounds;
+    CGFloat screenScale = window != nil ? window.screen.scale : [UIScreen mainScreen].scale;
+    CGFloat landscapePointsWidth = MAX(windowBounds.size.width, windowBounds.size.height);
+    CGFloat landscapePointsHeight = MIN(windowBounds.size.width, windowBounds.size.height);
+    CGFloat horizontalSafePoints = 0;
+    if (window != nil) {
+        if (windowBounds.size.width >= windowBounds.size.height) {
+            horizontalSafePoints = window.safeAreaInsets.left + window.safeAreaInsets.right;
+        } else if ([UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPhone && window.safeAreaInsets.bottom > 0) {
+            horizontalSafePoints = 2.0 * window.safeAreaInsets.top;
+        }
+    }
+    CGFloat safeAreaWidth = (landscapePointsWidth - horizontalSafePoints) * screenScale;
+    CGFloat fullScreenWidth = landscapePointsWidth * screenScale;
+    CGFloat fullScreenHeight = landscapePointsHeight * screenScale;
     
     self.resolutionDisplayView.layer.cornerRadius = 10;
     self.resolutionDisplayView.clipsToBounds = YES;
@@ -446,27 +662,30 @@ BOOL isCustomResolution(CGSize res) {
 - (void) updateResolutionDisplayViewText {
     NSInteger width = [self getChosenStreamWidth];
     NSInteger height = [self getChosenStreamHeight];
-    CGFloat viewFrameWidth = self.resolutionDisplayView.frame.size.width;
-    CGFloat viewFrameHeight = self.resolutionDisplayView.frame.size.height;
-    CGFloat padding = 10;
-    CGFloat fontSize = [UIFont smallSystemFontSize];
-    
-    for (UIView *subview in self.resolutionDisplayView.subviews) {
-        [subview removeFromSuperview];
+
+    if (_resTitleLabel == nil) {
+        for (UIView *subview in self.resolutionDisplayView.subviews) {
+            [subview removeFromSuperview];
+        }
+        _resTitleLabel = [[UILabel alloc] init];
+        _resTitleLabel.font = [UIFont systemFontOfSize:13.0];
+        _resTitleLabel.textColor = [UIColor labelColor];
+        _resTitleLabel.numberOfLines = 0;
+        _resTitleLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        [self.resolutionDisplayView addSubview:_resTitleLabel];
+
+        _resValueLabel = [[UILabel alloc] init];
+        _resValueLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        _resValueLabel.textColor = [UIColor labelColor];
+        _resValueLabel.numberOfLines = 1;
+        _resValueLabel.adjustsFontSizeToFitWidth = YES;
+        _resValueLabel.minimumScaleFactor = 0.75;
+        [self.resolutionDisplayView addSubview:_resValueLabel];
     }
-    UILabel *label1 = [[UILabel alloc] init];
-    label1.text = @"Set PC/Game resolution: ";
-    label1.font = [UIFont systemFontOfSize:fontSize];
-    [label1 sizeToFit];
-    label1.frame = CGRectMake(padding, (viewFrameHeight - label1.frame.size.height) / 2, label1.frame.size.width, label1.frame.size.height);
 
-    UILabel *label2 = [[UILabel alloc] init];
-    label2.text = [NSString stringWithFormat:@"%ld x %ld", (long)width, (long)height];
-    [label2 sizeToFit];
-    label2.frame = CGRectMake(viewFrameWidth - label2.frame.size.width - padding, (viewFrameHeight - label2.frame.size.height) / 2, label2.frame.size.width, label2.frame.size.height);
-
-    [self.resolutionDisplayView addSubview:label1];
-    [self.resolutionDisplayView addSubview:label2];
+    _resTitleLabel.text = @"Set PC/Game resolution:";
+    _resValueLabel.text = [NSString stringWithFormat:@"%ld x %ld", (long)width, (long)height];
+    [self.view setNeedsLayout];
 }
 
 - (void) bitrateSliderMoved {

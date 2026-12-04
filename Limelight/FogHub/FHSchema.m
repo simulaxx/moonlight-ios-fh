@@ -2,7 +2,7 @@
 //  FHSchema.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHSchema.h"
@@ -92,12 +92,30 @@ static BOOL FHValidSession(id _Nullable value) {
         && (FHIsNullish(session[@"game_id"]) || FHHasId(session, @"game_id"));
 }
 
+static BOOL FHValidBooking(id _Nullable value) {
+    if (!FHIsDictionary(value)) return NO;
+    NSDictionary *booking = (NSDictionary *)value;
+    return FHHasInteger(booking, @"id", 1, LLONG_MAX)
+        && FHHasId(booking, @"pc_id");
+}
+
+static BOOL FHValidPay(NSDictionary *json) {
+    if (!FHNullableString(json, @"payment_url") || !FHNullableString(json, @"confirmation_url")) return NO;
+    NSString *payURL = [json[@"payment_url"] isKindOfClass:[NSString class]] ? json[@"payment_url"] : nil;
+    NSString *confURL = [json[@"confirmation_url"] isKindOfClass:[NSString class]] ? json[@"confirmation_url"] : nil;
+    return payURL.length > 0 || confURL.length > 0;
+}
+
 static BOOL FHValidItems(FHEndpoint endpoint, id _Nullable value) {
     if (![value isKindOfClass:[NSArray class]]) return NO;
     for (id item in (NSArray *)value) {
         if (!FHIsDictionary(item)) return NO;
         if (endpoint == FHEndpointSessions) {
             if (!FHValidSession(item)) return NO;
+        } else if (endpoint == FHEndpointPcBookings) {
+            if (!FHValidBooking(item)) return NO;
+        } else if (endpoint == FHEndpointOperations) {
+            if (!FHHasInteger(item, @"id", 1, LLONG_MAX)) return NO;
         } else if (!FHHasId(item, @"id")) {
             return NO;
         }
@@ -139,7 +157,7 @@ static BOOL FHValidPlayInfo(NSDictionary *json) {
     if (!FHIsBoolean(json[@"requires_pin"])) return NO;
     if (![(NSNumber *)json[@"resume"] boolValue] && ![(NSNumber *)json[@"requires_pin"] boolValue]) return NO;
     if (!FHHasInteger(json, @"price", 0, LLONG_MAX)) return NO;
-    // iOS-клиент допускает отсутствие balance (FHHasNumericValue), поэтому поле необязательно.
+    // Клиент допускает отсутствие balance, поэтому поле необязательно.
     if (!FHIsNullish(json[@"balance"]) && !FHHasInteger(json, @"balance", LLONG_MIN, LLONG_MAX)) return NO;
     if (!FHHasInteger(json, @"bonus_minutes", 0, INT_MAX)) return NO;
     if (!FHOptionalBoolean(json, @"use_bonus")) return NO;
@@ -189,6 +207,12 @@ static NSString *FHEndpointName(FHEndpoint endpoint) {
         case FHEndpointCloseSession: return @"session/close";
         case FHEndpointSessionReview: return @"session/review";
         case FHEndpointSaveSessionReview: return @"session/review";
+        case FHEndpointPcBookings: return @"pc/bookings";
+        case FHEndpointPcBook: return @"pc/book";
+        case FHEndpointPcBookDelete: return @"pc/book";
+        case FHEndpointPlans: return @"user/plans";
+        case FHEndpointOperations: return @"user/operations";
+        case FHEndpointPay: return @"user/pay";
     }
     return @"unknown";
 }
@@ -205,7 +229,8 @@ static NSString *FHEndpointName(FHEndpoint endpoint) {
     id result = json[@"result"];
 
     if (endpoint == FHEndpointGames || endpoint == FHEndpointPcs || endpoint == FHEndpointFavoritePcs
-        || endpoint == FHEndpointGameSearch || endpoint == FHEndpointSessions) {
+        || endpoint == FHEndpointGameSearch || endpoint == FHEndpointSessions
+        || endpoint == FHEndpointPcBookings || endpoint == FHEndpointPlans || endpoint == FHEndpointOperations) {
         if (result != nil && !([result isKindOfClass:[NSString class]] && [(NSString *)result isEqualToString:@"success"])) {
             return NO;
         }
@@ -214,8 +239,7 @@ static NSString *FHEndpointName(FHEndpoint endpoint) {
             id pagination = json[@"pagination"];
             return FHIsDictionary(pagination) && FHIsBoolean(((NSDictionary *)pagination)[@"more"]);
         }
-        // iOS умеет брать пагинацию и из заголовков X-Pagination-*, поэтому _meta
-        // необязателен (мягче, чем Android), но при наличии должен быть корректным.
+        // Пагинацию можно брать из заголовков X-Pagination-*, поэтому _meta необязателен, но при наличии проверяется.
         id meta = json[@"_meta"];
         if (FHIsNullish(meta)) return YES;
         return FHHasInteger(meta, @"currentPage", 1, INT_MAX)
@@ -273,12 +297,21 @@ static NSString *FHEndpointName(FHEndpoint endpoint) {
             return FHValidPlay(json, NO);
         case FHEndpointPlaySuccess:
             return FHValidPlay(json, YES);
+        case FHEndpointPcBook:
+            return FHValidBooking(json[@"booking"]);
+        case FHEndpointPcBookDelete:
+            return FHNullableString(json, @"message");
+        case FHEndpointPay:
+            return FHValidPay(json);
         case FHEndpointNone:
         case FHEndpointGames:
         case FHEndpointGameSearch:
         case FHEndpointPcs:
         case FHEndpointFavoritePcs:
         case FHEndpointSessions:
+        case FHEndpointPcBookings:
+        case FHEndpointPlans:
+        case FHEndpointOperations:
             return NO;
     }
     return NO;

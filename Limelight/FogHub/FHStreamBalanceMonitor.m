@@ -2,7 +2,7 @@
 //  FHStreamBalanceMonitor.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHStreamBalanceMonitor.h"
@@ -57,7 +57,7 @@ static BOOL FHSplitHostPortOptional(NSString * _Nullable raw, NSString * _Nullab
     BOOL hasBrackets = ([s rangeOfString:@"["].location != NSNotFound || [s rangeOfString:@"]"].location != NSNotFound);
     NSArray<NSString *> *colonParts = [s componentsSeparatedByString:@":"];
     if (!hasBrackets && colonParts.count > 2) {
-        // Неэкранированный IPv6 без порта
+        // IPv6 без квадратных скобок и без порта.
         host = s;
     } else {
         NSRange addrRange = NSMakeRange(NSNotFound, 0);
@@ -321,8 +321,6 @@ static NSTimeInterval FHRateLimitWaitSeconds(BOOL is429) {
     [self runPollCycleForToken:self.generationToken];
 }
 
-#pragma mark - Таймеры и планирование опроса
-
 - (void)ensureLocalTickTimer {
     if (self.localTickTimer != nil || !self.running) return;
     NSUInteger token = self.generationToken;
@@ -350,7 +348,6 @@ static NSTimeInterval FHRateLimitWaitSeconds(BOOL is429) {
         [self evaluateThresholdsForRemaining:currentRemaining];
     }
 
-    // Если во время локального тика опустились <= 12 мин, а опрос был запланирован на 60 с, ускоряемся до 30 с.
     if (currentRemaining <= kFastPollThresholdMinutes && self.scheduledPollInterval > kFastPollInterval && !self.pollInFlight && self.pollTimer != nil) {
         NSTimeInterval rateWait = FHRateLimitWaitSeconds(NO);
         NSTimeInterval targetDelay = MAX(kFastPollInterval - (nowUptime - self.lastPollCompletedUptime), rateWait);
@@ -385,8 +382,6 @@ static NSTimeInterval FHRateLimitWaitSeconds(BOOL is429) {
     NSTimeInterval rateWait = FHRateLimitWaitSeconds(is429);
     [self schedulePollTimerWithDelay:MAX(baseInterval, rateWait)];
 }
-
-#pragma mark - Опрос сервера и определение сессии
 
 - (void)runPollCycleForToken:(NSUInteger)token {
     if (!self.running || self.generationToken != token) return;
@@ -476,7 +471,7 @@ static NSTimeInterval FHRateLimitWaitSeconds(BOOL is429) {
                 [s scheduleNextPollAfterRateLimit:YES];
                 return;
             }
-            // Fallback при 403/5xx/сетевой ошибке на GET /gamer/session?status=1&pc_id=.
+            // При 403, 5xx или сбое сети пробуем получить сессию через GET /gamer/session.
             [[FHClient shared] fetchSessionsWithStatus:@1
                                                   pcId:@(knownPcId)
                                                 gameId:nil
@@ -691,7 +686,7 @@ static NSTimeInterval FHRateLimitWaitSeconds(BOOL is429) {
             return;
         }
 
-        // При 403/ошибке (сессия уже идёт) или пустом url_moonlight: публичный /pc/preview без веб-логина.
+        // При 403 на /gamer/pc/play (сессия уже идёт) или пустом url_moonlight берём адрес с публичного /pc/preview.
         [[FHClient shared] fetchPreviewExtras:ses.pcId completion:^(BOOL playStation, NSString *moonlightAddress, NSError *previewErr) {
             FHStreamBalanceMonitor *s2 = weakSelf;
             if (!s2 || !s2.running || s2.generationToken != token) return;
@@ -787,8 +782,6 @@ static NSTimeInterval FHRateLimitWaitSeconds(BOOL is429) {
         [s ensurePriceAndFetchBalanceForToken:token];
     }];
 }
-
-#pragma mark - Тариф, баланс и расчёт остатка
 
 - (void)currentRegularPriceKopecks:(int64_t *)outRegular insecurePrice:(NSNumber * _Nullable * _Nullable)outInsecure {
     int64_t reg = 0;
@@ -976,8 +969,6 @@ static NSTimeInterval FHRateLimitWaitSeconds(BOOL is429) {
         [s scheduleNextPollAfterRateLimit:NO];
     }];
 }
-
-#pragma mark - Пороги и анти-спам
 
 - (void)evaluateThresholdsForRemaining:(double)remainingMin {
     if (!self.running || !self.hasKnownRemaining || self.appInactive) return;

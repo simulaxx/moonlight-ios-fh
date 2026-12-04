@@ -2,7 +2,7 @@
 //  FHPingService.m
 //  Moonlight (форк FogHub)
 //
-//  Интеграция с FogHub для moonlight-ios. Лицензия GPLv3, как и у остального Moonlight.
+//  Лицензия GPLv3, как и у остального Moonlight.
 //
 
 #import "FHPingService.h"
@@ -116,7 +116,7 @@ static const NSUInteger kMaxPreviewFetches = 2;
 - (void)resolveThenProbe:(NSNumber *)n {
     NSDate *failed = nil;
     @synchronized (self) { failed = self.previewFailedAt[n]; }
-    if (failed && [[NSDate date] timeIntervalSinceDate:failed] < 300) {   // Не долбим повторно страницы без скрипта с адресом
+    if (failed && [[NSDate date] timeIntervalSinceDate:failed] < 300) {   // Не запрашиваем повторно в течение 5 мин страницы, где адрес не найден.
         [self finish:n ms:-1 target:@"адрес неизвестен"];
         return;
     }

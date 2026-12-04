@@ -115,7 +115,7 @@
     
     HttpResponse* pairResp = [[HttpResponse alloc] init];
     if ([_callback respondsToSelector:@selector(pairRequestWillSend)]) {
-        [_callback pairRequestWillSend];   // Форк FogHub
+        [_callback pairRequestWillSend];
     }
     [_httpManager executeRequestSynchronously:[HttpRequest requestForResponse:pairResp withUrlRequest:[_httpManager newPairRequest:salt clientCert:_clientCert]]];
     if (![self verifyResponseStatus:pairResp]) {

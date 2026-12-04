@@ -158,8 +158,14 @@
 		F0C100020001000100010006 /* FHRegisterViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010006 /* FHRegisterViewController.m */; };
 		F0C100020001000100010008 /* FHBookingConfirmViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010008 /* FHBookingConfirmViewController.m */; };
 		F0C10002000100010001000A /* FHSessionsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C10001000100010001000A /* FHSessionsViewController.m */; };
+		F0C100020001000100010F04 /* FHPcListViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010F04 /* FHPcListViewController.m */; };
+		F0C100020001000100010F02 /* FHPcSorter.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010F02 /* FHPcSorter.m */; };
 		F0C10002000100010001000C /* FHLowBalanceWarningView.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C10001000100010001000C /* FHLowBalanceWarningView.m */; };
 		F0C10002000100010001000E /* FHStreamBalanceMonitor.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C10001000100010001000E /* FHStreamBalanceMonitor.m */; };
+		F0C100020001000100010010 /* FHBookingSlotViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010010 /* FHBookingSlotViewController.m */; };
+		F0C100020001000100010012 /* FHMyBookingsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010012 /* FHMyBookingsViewController.m */; };
+		F0C100020001000100010014 /* FHBalanceViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010014 /* FHBalanceViewController.m */; };
+		F0C100020001000100010016 /* FHOperationsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010016 /* FHOperationsViewController.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -389,10 +395,22 @@
 		F0C100010001000100010008 /* FHBookingConfirmViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHBookingConfirmViewController.m; sourceTree = "<group>"; };
 		F0C100010001000100010009 /* FHSessionsViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHSessionsViewController.h; sourceTree = "<group>"; };
 		F0C10001000100010001000A /* FHSessionsViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHSessionsViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010F03 /* FHPcListViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHPcListViewController.h; sourceTree = "<group>"; };
+		F0C100010001000100010F04 /* FHPcListViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHPcListViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010F01 /* FHPcSorter.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHPcSorter.h; sourceTree = "<group>"; };
+		F0C100010001000100010F02 /* FHPcSorter.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHPcSorter.m; sourceTree = "<group>"; };
 		F0C10001000100010001000B /* FHLowBalanceWarningView.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHLowBalanceWarningView.h; sourceTree = "<group>"; };
 		F0C10001000100010001000C /* FHLowBalanceWarningView.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHLowBalanceWarningView.m; sourceTree = "<group>"; };
 		F0C10001000100010001000D /* FHStreamBalanceMonitor.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHStreamBalanceMonitor.h; sourceTree = "<group>"; };
 		F0C10001000100010001000E /* FHStreamBalanceMonitor.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHStreamBalanceMonitor.m; sourceTree = "<group>"; };
+		F0C10001000100010001000F /* FHBookingSlotViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHBookingSlotViewController.h; sourceTree = "<group>"; };
+		F0C100010001000100010010 /* FHBookingSlotViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHBookingSlotViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010011 /* FHMyBookingsViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHMyBookingsViewController.h; sourceTree = "<group>"; };
+		F0C100010001000100010012 /* FHMyBookingsViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHMyBookingsViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010013 /* FHBalanceViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHBalanceViewController.h; sourceTree = "<group>"; };
+		F0C100010001000100010014 /* FHBalanceViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHBalanceViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010015 /* FHOperationsViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHOperationsViewController.h; sourceTree = "<group>"; };
+		F0C100010001000100010016 /* FHOperationsViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHOperationsViewController.m; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -806,10 +824,22 @@
 				F0C100010001000100010008 /* FHBookingConfirmViewController.m */,
 				F0C100010001000100010009 /* FHSessionsViewController.h */,
 				F0C10001000100010001000A /* FHSessionsViewController.m */,
+				F0C100010001000100010F03 /* FHPcListViewController.h */,
+				F0C100010001000100010F04 /* FHPcListViewController.m */,
+				F0C100010001000100010F01 /* FHPcSorter.h */,
+				F0C100010001000100010F02 /* FHPcSorter.m */,
 				F0C10001000100010001000B /* FHLowBalanceWarningView.h */,
 				F0C10001000100010001000C /* FHLowBalanceWarningView.m */,
 				F0C10001000100010001000D /* FHStreamBalanceMonitor.h */,
 				F0C10001000100010001000E /* FHStreamBalanceMonitor.m */,
+				F0C10001000100010001000F /* FHBookingSlotViewController.h */,
+				F0C100010001000100010010 /* FHBookingSlotViewController.m */,
+				F0C100010001000100010011 /* FHMyBookingsViewController.h */,
+				F0C100010001000100010012 /* FHMyBookingsViewController.m */,
+				F0C100010001000100010013 /* FHBalanceViewController.h */,
+				F0C100010001000100010014 /* FHBalanceViewController.m */,
+				F0C100010001000100010015 /* FHOperationsViewController.h */,
+				F0C100010001000100010016 /* FHOperationsViewController.m */,
 			);
 			path = FogHub;
 			sourceTree = "<group>";
@@ -1036,8 +1066,14 @@
 				F0C100020001000100010006 /* FHRegisterViewController.m in Sources */,
 				F0C100020001000100010008 /* FHBookingConfirmViewController.m in Sources */,
 				F0C10002000100010001000A /* FHSessionsViewController.m in Sources */,
+				F0C100020001000100010F04 /* FHPcListViewController.m in Sources */,
+				F0C100020001000100010F02 /* FHPcSorter.m in Sources */,
 				F0C10002000100010001000C /* FHLowBalanceWarningView.m in Sources */,
 				F0C10002000100010001000E /* FHStreamBalanceMonitor.m in Sources */,
+				F0C100020001000100010010 /* FHBookingSlotViewController.m in Sources */,
+				F0C100020001000100010012 /* FHMyBookingsViewController.m in Sources */,
+				F0C100020001000100010014 /* FHBalanceViewController.m in Sources */,
+				F0C100020001000100010016 /* FHOperationsViewController.m in Sources */,
 				FB290D0719B2C406004C83CF /* Limelight.xcdatamodeld in Sources */,
 				9819CC22254F180F008A7C8E /* AbsoluteTouchHandler.m in Sources */,
 				9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */,
@@ -1387,7 +1423,7 @@
 					"$(PROJECT_DIR)/libs/SDL2/lib/iOS-Sim",
 					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = foghub.moonlight;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE = "";
@@ -1437,7 +1473,7 @@
 					"$(PROJECT_DIR)/libs/SDL2/lib/iOS-Sim",
 					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
 				);
-				MARKETING_VERSION = 1.0;
+				MARKETING_VERSION = 2.0;
 				PRODUCT_BUNDLE_IDENTIFIER = foghub.moonlight;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE = "";
