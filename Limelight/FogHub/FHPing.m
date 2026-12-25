@@ -124,8 +124,7 @@ static BOOL FHParseStrictPort(NSString *s, NSInteger *outPort) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSInteger a = [self syncPing:host port:port timeout:timeout];
         NSInteger best = a;
-        if (a >= 0) {
-            // Делаем второй замер после успешного отклика, чтобы точнее оценить задержку.
+        if (a >= 0 && a < 250) {
             NSInteger b = [self syncPing:host port:port timeout:timeout];
             if (b >= 0) best = MIN(a, b);
         }

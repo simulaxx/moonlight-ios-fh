@@ -14,6 +14,8 @@
 #import "FHGamesViewController.h"
 #import "FHAutoPair.h"
 #import "FHBookingSlotViewController.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
 #import "DataManager.h"
 #import "TemporarySettings.h"
 
@@ -40,6 +42,8 @@ typedef NS_ENUM(NSInteger, FHPcSummaryRow) {
     FHPcSummaryRowStatus = 0,
     FHPcSummaryRowPlayNow,
     FHPcSummaryRowPrice,
+    FHPcSummaryRowBonusMinutes,
+    FHPcSummaryRowMerchant,
     FHPcSummaryRowPing,
     FHPcSummaryRowGpu,
     FHPcSummaryRowCpu,
@@ -48,7 +52,6 @@ typedef NS_ENUM(NSInteger, FHPcSummaryRow) {
 
 typedef NS_ENUM(NSInteger, FHPcActionRow) {
     FHPcActionFavorite = 0,
-    FHPcActionAddToMoonlight,
     FHPcActionMeasurePing,
     FHPcActionOpenWeb,
     FHPcActionCount
@@ -58,6 +61,7 @@ static const NSUInteger kGamesPreview = 6;
 static const CGSize kLogo = {92, 35};
 
 @interface FHPcSummaryButtonsCell : UITableViewCell
+@property (nonatomic, strong, readonly) UIStackView *buttonsStack;
 @property (nonatomic, strong, readonly) UIButton *playButton;
 @property (nonatomic, strong, readonly) UIButton *scheduleButton;
 @property (nonatomic, copy, nullable) void (^onPlayTap)(void);
@@ -79,25 +83,36 @@ static const CGSize kLogo = {92, 35};
         _scheduleButton.translatesAutoresizingMaskIntoConstraints = NO;
         [_scheduleButton addTarget:self action:@selector(handleScheduleTap) forControlEvents:UIControlEventTouchUpInside];
 
-        UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[_playButton, _scheduleButton]];
-        stack.axis = UILayoutConstraintAxisVertical;
-        stack.spacing = 10.0;
-        stack.alignment = UIStackViewAlignmentFill;
-        stack.distribution = UIStackViewDistributionFill;
-        stack.translatesAutoresizingMaskIntoConstraints = NO;
-        [self.contentView addSubview:stack];
+        _buttonsStack = [[UIStackView alloc] initWithArrangedSubviews:@[_playButton, _scheduleButton]];
+        _buttonsStack.axis = UILayoutConstraintAxisVertical;
+        _buttonsStack.spacing = 10.0;
+        _buttonsStack.alignment = UIStackViewAlignmentFill;
+        _buttonsStack.distribution = UIStackViewDistributionFill;
+        _buttonsStack.translatesAutoresizingMaskIntoConstraints = NO;
+        [self.contentView addSubview:_buttonsStack];
 
-        NSLayoutConstraint *bottom = [stack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-12.0];
+        NSLayoutConstraint *bottom = [_buttonsStack.bottomAnchor constraintEqualToAnchor:self.contentView.bottomAnchor constant:-12.0];
         bottom.priority = UILayoutPriorityDefaultHigh;
 
         [NSLayoutConstraint activateConstraints:@[
-            [stack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:12.0],
+            [_buttonsStack.topAnchor constraintEqualToAnchor:self.contentView.topAnchor constant:12.0],
             bottom,
-            [stack.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
-            [stack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
+            [_buttonsStack.leadingAnchor constraintEqualToAnchor:self.contentView.leadingAnchor constant:16.0],
+            [_buttonsStack.trailingAnchor constraintEqualToAnchor:self.contentView.trailingAnchor constant:-16.0],
         ]];
     }
     return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    BOOL wide = (self.contentView.bounds.size.width >= 560.0) && !self.scheduleButton.hidden;
+    UILayoutConstraintAxis targetAxis = wide ? UILayoutConstraintAxisHorizontal : UILayoutConstraintAxisVertical;
+    UIStackViewDistribution targetDist = wide ? UIStackViewDistributionFillEqually : UIStackViewDistributionFill;
+    if (self.buttonsStack.axis != targetAxis || self.buttonsStack.distribution != targetDist) {
+        self.buttonsStack.axis = targetAxis;
+        self.buttonsStack.distribution = targetDist;
+    }
 }
 
 - (void)prepareForReuse {
@@ -126,6 +141,7 @@ static const CGSize kLogo = {92, 35};
     schedCfg.imagePadding = 8.0;
     self.scheduleButton.configuration = schedCfg;
     self.scheduleButton.hidden = !canScheduleBooking;
+    [self setNeedsLayout];
 }
 
 - (void)handlePlayTap {
@@ -138,7 +154,7 @@ static const CGSize kLogo = {92, 35};
 
 @end
 
-@interface FHPcViewController ()
+@interface FHPcViewController () <FHGamepadNavigable>
 @property (nonatomic, strong) FHPc *pc;
 @property (nonatomic, strong, nullable) NSArray<FHGame *> *games;
 @property (nonatomic) BOOL playStationKnown;
@@ -149,7 +165,9 @@ static const CGSize kLogo = {92, 35};
 @property (nonatomic) BOOL detailsExpanded;
 @property (nonatomic, strong) NSTimer *timer;
 @property (nonatomic, strong) NSArray<FHGame *> *topGames;
+@property (nonatomic, strong) UIBarButtonItem *refreshButton;
 @property (nonatomic, strong) UIBarButtonItem *favButton;
+@property (nonatomic) BOOL favBarIsFilled;
 @property (nonatomic) BOOL loadingView, loadingPreview;
 @property (nonatomic) NSUInteger refreshToken;
 @property (nonatomic, copy, nullable) NSString *gamesLoadError;
@@ -168,14 +186,16 @@ static const CGSize kLogo = {92, 35};
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = self.pc.name;
-    UIBarButtonItem *refresh = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh target:self action:@selector(refresh)];
-    refresh.accessibilityLabel = @"Обновить";
-    self.favButton = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"star"] style:UIBarButtonItemStylePlain target:self action:@selector(promptFavorite)];
-    self.favButton.accessibilityLabel = @"Избранное";
-    self.navigationItem.rightBarButtonItems = @[refresh, self.favButton];
+    self.tableView.cellLayoutMarginsFollowReadableWidth = NO;
+    self.refreshButton = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemRefresh
+                                                           gamepadAction:FHGamepadActionRefresh
+                                                                  target:self
+                                                                selector:@selector(refreshTapped)];
+    self.refreshButton.accessibilityLabel = @"Обновить";
+    [self updateFavoriteBarButton:(self.pc.hasViewDetails && self.pc.isFavorite) forceUpdate:YES];
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(pingUpdated:) name:FHPingUpdatedNotification object:nil];
     [self rebuild];
-    [self refresh];
+    [self refreshWithForce:NO];
 }
 
 - (void)dealloc {
@@ -185,6 +205,7 @@ static const CGSize kLogo = {92, 35};
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    [FHGamepadGlyphView configureBackGlyphForViewController:self];
     [self refreshPingRows];
 }
 
@@ -205,7 +226,15 @@ static const CGSize kLogo = {92, 35};
     self.timer = nil;
 }
 
+- (void)refreshTapped {
+    [self refreshWithForce:YES];
+}
+
 - (void)refresh {
+    [self refreshWithForce:YES];
+}
+
+- (void)refreshWithForce:(BOOL)force {
     __weak FHPcViewController *weakSelf = self;
     NSUInteger token = ++self.refreshToken;
     self.loadingView = YES;
@@ -213,7 +242,7 @@ static const CGSize kLogo = {92, 35};
     self.gamesLoadError = nil;
     [self rebuild];
 
-    [[FHClient shared] fetchPcView:self.pc.pcId expandGames:YES completion:^(FHPc * _Nullable pc, NSError * _Nullable err) {
+    [[FHClient shared] fetchPcView:self.pc.pcId expandGames:YES forceRefresh:force completion:^(FHPc * _Nullable pc, NSError * _Nullable err) {
         FHPcViewController *s = weakSelf;
         if (!s || s.refreshToken != token) return;
         s.loadingView = NO;
@@ -231,7 +260,7 @@ static const CGSize kLogo = {92, 35};
         [s rebuild];
     }];
 
-    [[FHClient shared] fetchPreviewExtras:self.pc.pcId completion:^(BOOL ps5, NSString * _Nullable moonlightAddr, NSError * _Nullable err) {
+    [[FHClient shared] fetchPreviewExtras:self.pc.pcId forceRefresh:force completion:^(BOOL ps5, NSString * _Nullable moonlightAddr, NSError * _Nullable err) {
         FHPcViewController *s = weakSelf;
         if (!s || s.refreshToken != token) return;
         s.loadingPreview = NO;
@@ -283,6 +312,12 @@ static const CGSize kLogo = {92, 35};
         [rows addObject:@(FHPcSummaryRowPlayNow)];
     }
     [rows addObject:@(FHPcSummaryRowPrice)];
+    if (pc.bonusMinutes > 0) {
+        [rows addObject:@(FHPcSummaryRowBonusMinutes)];
+    }
+    if (pc.merchant.length > 0) {
+        [rows addObject:@(FHPcSummaryRowMerchant)];
+    }
     [rows addObject:@(FHPcSummaryRowPing)];
     if (pc.gpu.length > 0) {
         [rows addObject:@(FHPcSummaryRowGpu)];
@@ -299,9 +334,15 @@ static const CGSize kLogo = {92, 35};
     NSMutableArray<NSArray<NSString *> *> *details = [NSMutableArray array];
 
     NSString *insecPrice = [pc formattedInsecurePricePerHour];
-    if (insecPrice.length) [details addObject:@[@"Цена insecure", insecPrice]];
+    if (insecPrice.length) [details addObject:@[@"Тариф insecure (без шифрования)", insecPrice]];
     if (pc.hasViewDetails && pc.hourback > 0) {
         [details addObject:@[@"Кешбэк (бонусы/час)", [NSString stringWithFormat:@"%ld%%", (long)pc.hourback]]];
+    }
+    if (pc.bonusMinutes > 0) {
+        [details addObject:@[@"Бонусные минуты", [NSString stringWithFormat:@"%ld мин", (long)pc.bonusMinutes]]];
+    }
+    if (pc.hasAllowBonus) {
+        [details addObject:@[@"Оплата бонусами", pc.allowBonus ? @"да" : @"нет"]];
     }
     if (pc.ramGb > 0) {
         [details addObject:@[@"ОЗУ", pc.ramAuto ? [NSString stringWithFormat:@"%ld ГБ (авто)", (long)pc.ramGb]
@@ -347,14 +388,32 @@ static const CGSize kLogo = {92, 35};
     if (pc.dateUpdate.length) [details addObject:@[@"Обновлено", pc.dateUpdate]];
 
     NSString *addr = [self address];
-    [details addObject:@[@"Адрес Moonlight", addr ? [FHActions plainAddress:addr] : (self.loadingPreview ? @"…" : @"-")]];
+    [details addObject:@[@"Адрес сервера", addr ? [FHActions plainAddress:addr] : (self.loadingPreview ? @"…" : @"-")]];
     [details addObject:@[@"Пинг до сайта foghub.ru", [self foghubPingText]]];
     return details;
 }
 
+- (void)updateFavoriteBarButton:(BOOL)isFav forceUpdate:(BOOL)forceUpdate {
+    if (!forceUpdate && self.favButton && self.favBarIsFilled == isFav) return;
+    self.favBarIsFilled = isFav;
+    self.favButton = [FHGamepadGlyphView barButtonItemWithTitle:nil
+                                                    systemImage:(isFav ? @"star.fill" : @"star")
+                                                  gamepadAction:FHGamepadActionSecondary
+                                                         target:self
+                                                       selector:@selector(toggleFavorite)];
+    self.favButton.accessibilityLabel = @"Избранное";
+    if (self.refreshButton) {
+        self.navigationItem.rightBarButtonItems = @[self.refreshButton, self.favButton];
+    }
+}
+
+- (void)toggleFavorite {
+    [self promptFavorite];
+}
+
 - (void)rebuild {
     FHPc *pc = self.pc;
-    self.favButton.image = [UIImage systemImageNamed:(pc.hasViewDetails && pc.isFavorite) ? @"star.fill" : @"star"];
+    [self updateFavoriteBarButton:(pc.hasViewDetails && pc.isFavorite) forceUpdate:NO];
     self.summaryRows = [self buildSummaryRows];
     self.detailsInfo = [self buildDetailsInfo];
     [self.tableView reloadData];
@@ -406,7 +465,7 @@ static const CGSize kLogo = {92, 35};
         __weak FHPcViewController *weakSelf = self;
         [FHActions presentLoginFrom:self completion:^(BOOL ok) {
             FHPcViewController *s = weakSelf;
-            if (ok && s) [s refresh];
+            if (ok && s) [s refreshWithForce:YES];
         }];
         return;
     }
@@ -422,7 +481,7 @@ static const CGSize kLogo = {92, 35};
     }];
     __weak FHPcViewController *weakSelf = self;
     __weak UIAlertController *wa = a;
-    [a addAction:[UIAlertAction actionWithTitle:(currentlyFav ? @"Сохранить" : @"Добавить") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:(currentlyFav ? @"Сохранить" : @"Добавить") style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
         FHPcViewController *s0 = weakSelf;
         if (!s0) return;
         NSString *comment = wa.textFields.firstObject.text ?: @"";
@@ -434,12 +493,13 @@ static const CGSize kLogo = {92, 35};
             s.pc.viewLoadedWithAuth = YES;
             s.pc.isFavorite = res.isFavorite;
             s.pc.favoriteComment = res.comment;
+            [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
             [s rebuild];
             if (s.onChange) s.onChange();
         }];
     }]];
     if (currentlyFav) {
-        [a addAction:[UIAlertAction actionWithTitle:@"Удалить из избранного" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+        [a addAction:[UIAlertAction fh_actionWithTitle:@"Удалить из избранного" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
             FHPcViewController *s0 = weakSelf;
             if (!s0) return;
             [[FHClient shared] setFavoritePc:s0.pc.pcId remove:YES comment:nil completion:^(FHFavoriteResult * _Nullable res, NSError * _Nullable err) {
@@ -455,7 +515,7 @@ static const CGSize kLogo = {92, 35};
             }];
         }]];
     }
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:a animated:YES completion:nil];
 }
 
@@ -473,7 +533,7 @@ static const CGSize kLogo = {92, 35};
     if (![FHClient shared].hasStoredAuth) {
         [FHActions presentLoginFrom:self completion:^(BOOL ok) {
             FHPcViewController *s = weakSelf;
-            if (ok && s) [s refresh];
+            if (ok && s) [s refreshWithForce:YES];
         }];
         return;
     }
@@ -482,7 +542,7 @@ static const CGSize kLogo = {92, 35};
         FHPcViewController *s = weakSelf;
         if (!s) return;
         if (s.onChange) s.onChange();
-        [s refresh];
+        [s refreshWithForce:YES];
     };
     [self.navigationController pushViewController:vc animated:YES];
 }
@@ -522,7 +582,7 @@ static const CGSize kLogo = {92, 35};
         }
         if (measuring) pingText = [pingText stringByAppendingString:@" ↻"];
     } else if (measuring) {
-        pingText = @"меряю…";
+        pingText = @"замеряю…";
         pingColor = [UIColor secondaryLabelColor];
     } else if (pc.siteLatencyMs >= 0) {
         pingText = [NSString stringWithFormat:@"%ld мс (сервер)", (long)pc.siteLatencyMs];
@@ -591,6 +651,20 @@ static const CGSize kLogo = {92, 35};
                 cfg.secondaryTextProperties.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightBold];
                 cfg.secondaryTextProperties.color = [UIColor labelColor];
                 break;
+            case FHPcSummaryRowBonusMinutes:
+                cfg.text = @"Бонусные минуты";
+                cfg.secondaryText = [NSString stringWithFormat:@"%ld мин", (long)pc.bonusMinutes];
+                cfg.secondaryTextProperties.color = [UIColor systemGreenColor];
+                cfg.image = [UIImage systemImageNamed:@"gift.fill"];
+                cfg.imageProperties.tintColor = [UIColor systemGreenColor];
+                break;
+            case FHPcSummaryRowMerchant:
+                cfg.text = @"Мерчант";
+                cfg.secondaryText = pc.merchant;
+                cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+                cfg.image = [UIImage systemImageNamed:@"person.fill"];
+                cfg.imageProperties.tintColor = [UIColor secondaryLabelColor];
+                break;
             case FHPcSummaryRowPing:
                 [self configurePingContent:cfg];
                 break;
@@ -620,16 +694,14 @@ static const CGSize kLogo = {92, 35};
         cell.selectionStyle = UITableViewCellSelectionStyleNone;
 
         if (!self.games) {
-            UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
-            if (self.gamesLoadError.length) {
-                cfg.text = [NSString stringWithFormat:@"Ошибка загрузки игр: %@ (нажмите, чтобы повторить)", self.gamesLoadError];
-                cfg.textProperties.color = [UIColor systemRedColor];
-                cfg.textProperties.numberOfLines = 0;
-                cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-            } else {
-                cfg.text = @"Загрузка…";
-                cfg.textProperties.color = [UIColor secondaryLabelColor];
+            if (!self.gamesLoadError.length) {
+                return [FHSkeletonTableCell dequeueInTableView:tableView style:FHSkeletonStyleGameRow];
             }
+            UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
+            cfg.text = [NSString stringWithFormat:@"Ошибка загрузки игр: %@ (нажмите, чтобы повторить)", self.gamesLoadError];
+            cfg.textProperties.color = [UIColor systemRedColor];
+            cfg.textProperties.numberOfLines = 0;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
             cell.contentConfiguration = cfg;
             return cell;
         }
@@ -660,8 +732,9 @@ static const CGSize kLogo = {92, 35};
         UIListContentConfiguration *cfg = [UIListContentConfiguration subtitleCellConfiguration];
         cfg.text = g.name.length ? g.name : [NSString stringWithFormat:@"Игра #%ld", (long)g.gameId];
         cfg.textProperties.numberOfLines = 1;
-        cfg.secondaryText = g.launcherType;
+        cfg.secondaryText = [g pcGameMetadataSummary];
         cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+        cfg.secondaryTextProperties.numberOfLines = 2;
         cfg.imageProperties.maximumSize = kLogo;
         cfg.imageProperties.reservedLayoutSize = kLogo;
         cfg.imageProperties.cornerRadius = 6.0;
@@ -682,7 +755,9 @@ static const CGSize kLogo = {92, 35};
                     if ([c.contentConfiguration isKindOfClass:[UIListContentConfiguration class]]) {
                         UIListContentConfiguration *updated = [(UIListContentConfiguration *)c.contentConfiguration copy];
                         updated.image = [FHImageCache thumbnail:img size:kLogo];
-                        c.contentConfiguration = updated;
+                        [UIView transitionWithView:c.contentView duration:0.20 options:UIViewAnimationOptionTransitionCrossDissolve animations:^{
+                            c.contentConfiguration = updated;
+                        } completion:nil];
                     }
                 }
             }];
@@ -735,16 +810,6 @@ static const CGSize kLogo = {92, 35};
             if (isFav) cfg.imageProperties.tintColor = [UIColor systemYellowColor];
             break;
         }
-        case FHPcActionAddToMoonlight: {
-            BOOL hasAddr = ([self address].length > 0);
-            cfg.text = @"Только добавить в Moonlight";
-            cfg.image = [UIImage systemImageNamed:@"desktopcomputer.and.arrow.down"];
-            if (!hasAddr) {
-                cfg.textProperties.color = [UIColor tertiaryLabelColor];
-                cfg.imageProperties.tintColor = [UIColor tertiaryLabelColor];
-            }
-            break;
-        }
         case FHPcActionMeasurePing:
             cfg.text = @"Измерить пинг сейчас";
             cfg.image = [UIImage systemImageNamed:@"antenna.radiowaves.left.and.right"];
@@ -788,17 +853,17 @@ static const CGSize kLogo = {92, 35};
             FHPcViewController *s = weakSelf;
             if (!s) return;
             if (booked && s.onChange) s.onChange();
-            [s refresh];
+            [s refreshWithForce:YES];
         }];
     };
     if (!self.pc.virtualDisplay && !FHIsMoonlightStreamResolution16By9()) {
         UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Нестандартное соотношение сторон"
-                                                                       message:@"В настройках Moonlight выбрано нестандартное соотношение сторон. Выбранный ПК не поддерживает динамическое разрешение, из-за чего во время игры по краям появятся чёрные полосы."
+                                                                       message:@"В настройках стрима выбрано нестандартное соотношение сторон. Этот ПК не поддерживает динамическое разрешение, поэтому во время игры по краям появятся чёрные полосы."
                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Продолжить" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+        [alert addAction:[UIAlertAction fh_actionWithTitle:@"Продолжить" style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
             proceed();
         }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+        [alert addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
         [self presentViewController:alert animated:YES completion:nil];
         return;
     }
@@ -840,7 +905,7 @@ static const CGSize kLogo = {92, 35};
     }
     if (ip.section == FHPcSectionGames) {
         if (!self.games && self.gamesLoadError.length && !self.loadingView) {
-            [self refresh];
+            [self refreshWithForce:YES];
             return;
         }
         if (self.games.count > kGamesPreview && (NSUInteger)ip.row >= kGamesPreview) {
@@ -866,12 +931,6 @@ static const CGSize kLogo = {92, 35};
         case FHPcActionFavorite:
             [self promptFavorite];
             break;
-        case FHPcActionAddToMoonlight: {
-            NSString *addr = [self address];
-            if (!addr) { [FHActions showError:@"Адрес Moonlight пока неизвестен (страница ПК не загрузилась)" from:self]; return; }
-            [FHActions addToMoonlight:addr pcId:self.pc.pcId];
-            break;
-        }
         case FHPcActionMeasurePing:
             [self measure:YES];
             break;
@@ -883,6 +942,25 @@ static const CGSize kLogo = {92, 35};
         case FHPcActionCount:
             break;
     }
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    switch (action) {
+        case FHGamepadActionRefresh:
+            [self refreshWithForce:YES];
+            return YES;
+        case FHGamepadActionSecondary:
+            [self toggleFavorite];
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+- (void)fh_gamepadStateDidChange {
+    [FHGamepadGlyphView configureBackGlyphForViewController:self];
 }
 
 @end

@@ -19,6 +19,10 @@
     return [self isSafeMethod:method];
 }
 
++ (BOOL)shouldCoalesceMethod:(nullable NSString *)method {
+    return [self isSafeMethod:method];
+}
+
 + (BOOL)isRetryableNetworkError:(nullable NSError *)error {
     if (!error || ![error.domain isEqualToString:NSURLErrorDomain]) return NO;
     return error.code == NSURLErrorNetworkConnectionLost

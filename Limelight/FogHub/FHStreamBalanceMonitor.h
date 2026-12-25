@@ -13,6 +13,10 @@ NS_ASSUME_NONNULL_BEGIN
 @interface FHStreamBalanceMonitor : NSObject
 
 @property (nonatomic, readonly, getter=isRunning) BOOL running;
+@property (nonatomic, readonly) BOOL hasKnownRemaining;
+@property (nonatomic, readonly) NSInteger currentRemainingMinutes;
+@property (nonatomic, readonly) NSInteger resolvedPcId;
+@property (nonatomic, readonly) NSInteger resolvedSessionId;
 
 - (instancetype)initWithHostAddress:(nullable NSString *)hostAddress
                           httpsPort:(unsigned short)httpsPort

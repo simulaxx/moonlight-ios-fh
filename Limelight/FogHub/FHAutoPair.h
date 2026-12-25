@@ -22,6 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, copy, nullable) void (^openHost)(TemporaryHost *host);
 @property (nonatomic, copy, nullable) TemporaryHost * _Nullable (^hostForAddress)(NSString *address);
 @property (nonatomic, copy, nullable) void (^cancelPendingPair)(void);
+@property (nonatomic, copy, nullable) void (^showMoonlight)(void);
+@property (nonatomic, copy, nullable) void (^returnToFogHub)(void);
+@property (nonatomic, copy, nullable) void (^openMoonlightSettings)(void);
 @property (nonatomic, readonly) BOOL ready;
 @end
 

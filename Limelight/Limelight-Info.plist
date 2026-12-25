@@ -7,9 +7,9 @@
 	<key>CADisableMinimumFrameDurationOnPhone</key>
 	<true/>
 	<key>CFBundleDevelopmentRegion</key>
-	<string>en</string>
+	<string>ru</string>
 	<key>CFBundleDisplayName</key>
-	<string>Moonlight FH</string>
+	<string>FogHub</string>
 	<key>CFBundleExecutable</key>
 	<string>${EXECUTABLE_NAME}</string>
 	<key>CFBundleIdentifier</key>
@@ -26,6 +26,10 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>FHSentryDSN</key>
+	<string></string>
+	<key>FHSentryEnabled</key>
+	<false/>
 	<key>GCSupportedGameControllers</key>
 	<array>
 		<dict>
@@ -41,6 +45,11 @@
 	<false/>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.games</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>fogmic</string>
+		<string>tg</string>
+	</array>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSAppTransportSecurity</key>
@@ -49,15 +58,50 @@
 		<true/>
 	</dict>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Bluetooth access allows Moonlight to connect to Citrix X1 mice.</string>
+	<string>Доступ к Bluetooth нужен FogHub для подключения мышей Citrix X1.</string>
 	<key>NSBluetoothPeripheralUsageDescription</key>
-	<string>Bluetooth access allows Moonlight to connect to Citrix X1 mice.</string>
+	<string>Доступ к Bluetooth нужен FogHub для подключения мышей Citrix X1.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_nvstream._tcp</string>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Moonlight uses the local network to connect to your gaming PC for streaming.</string>
+	<string>Доступ к локальной сети нужен FogHub для подключения к игровому ПК и стрима.</string>
+	<key>UIApplicationShortcutItems</key>
+	<array>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>desktopcomputer</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Компьютеры</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>foghub.pcs</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>gamecontroller.fill</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Игры</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>foghub.games</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>calendar.badge.clock</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Мои брони</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>foghub.bookings</string>
+		</dict>
+		<dict>
+			<key>UIApplicationShortcutItemIconSymbolName</key>
+			<string>rublesign.circle</string>
+			<key>UIApplicationShortcutItemTitle</key>
+			<string>Баланс</string>
+			<key>UIApplicationShortcutItemType</key>
+			<string>foghub.balance</string>
+		</dict>
+	</array>
 	<key>UIApplicationSupportsIndirectInputEvents</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>
@@ -70,12 +114,10 @@
 	<array>
 		<string>armv7</string>
 	</array>
-	<key>UIRequiresFullScreen</key>
-	<true/>
 	<key>UIRequiresPersistentWiFi</key>
 	<true/>
 	<key>UIStatusBarHidden</key>
-	<true/>
+	<false/>
 	<key>UISupportedInterfaceOrientations</key>
 	<array>
 		<string>UIInterfaceOrientationPortrait</string>
@@ -90,6 +132,6 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>UIViewControllerBasedStatusBarAppearance</key>
-	<false/>
+	<true/>
 </dict>
 </plist>

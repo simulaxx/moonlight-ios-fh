@@ -150,6 +150,17 @@ static BOOL FHValidReview(id _Nullable value, BOOL isGet) {
     return FHHasInteger(review, @"rating", isGet ? 0 : 1, 5);
 }
 
+static BOOL FHValidUserMessages(id _Nullable value) {
+    if (![value isKindOfClass:[NSArray class]]) return NO;
+    for (id item in (NSArray *)value) {
+        if (!FHIsDictionary(item)) return NO;
+        NSDictionary *msg = (NSDictionary *)item;
+        if (![msg[@"type"] isKindOfClass:[NSString class]]) return NO;
+        if (![msg[@"message"] isKindOfClass:[NSString class]]) return NO;
+    }
+    return YES;
+}
+
 static BOOL FHValidPlayInfo(NSDictionary *json) {
     if (!FHHasId(json[@"pc"], @"id")) return NO;
     if (!FHIsNullish(json[@"game_id"]) && !FHHasInteger(json, @"game_id", 0, INT_MAX)) return NO;
@@ -176,6 +187,7 @@ static BOOL FHValidPlay(NSDictionary *json, BOOL isSuccessEndpoint) {
     if ([session[@"pc_id"] integerValue] != [pc[@"id"] integerValue]) return NO;
     if (isSuccessEndpoint && session[@"status"] != nil && !FHHasInteger(session, @"status", 1, 1)) return NO;
     if (!FHIsNullish(session[@"game_id"]) && !FHHasId(session, @"game_id")) return NO;
+    if (!FHNullableString(json, @"url_microphone")) return NO;
     return FHOptionalBoolean(json, @"with_resume");
 }
 
@@ -192,9 +204,11 @@ static NSString *FHEndpointName(FHEndpoint endpoint) {
         case FHEndpointNotifications: return @"user/notifications";
         case FHEndpointUpdateNotifications: return @"user/notifications";
         case FHEndpointRegenerateApiToken: return @"user/regenerate-api-token";
+        case FHEndpointUserMessages: return @"user/messages";
         case FHEndpointGames: return @"game";
         case FHEndpointGameSearch: return @"game/search";
         case FHEndpointGame: return @"game/view";
+        case FHEndpointSetGameFavorite: return @"game/favorite";
         case FHEndpointPcs: return @"pc";
         case FHEndpointPc: return @"pc/view";
         case FHEndpointFavoritePcs: return @"pc?mode=4";
@@ -277,8 +291,14 @@ static NSString *FHEndpointName(FHEndpoint endpoint) {
         case FHEndpointRestore:
         case FHEndpointChangePassword:
             return YES;
+        case FHEndpointUserMessages:
+            return FHValidUserMessages(json[@"messages"]);
         case FHEndpointGame:
             return FHHasId(json[@"game"], @"id");
+        case FHEndpointSetGameFavorite:
+            return FHIsBoolean(json[@"is_favorite"])
+                && FHOptionalBoolean(json, @"is_want")
+                && FHNullableString(json, @"comment");
         case FHEndpointPc:
             return FHHasId(json[@"pc"], @"id");
         case FHEndpointSetPcFavorite:

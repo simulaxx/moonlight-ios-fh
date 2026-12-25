@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (BOOL)isSafeMethod:(nullable NSString *)method;
 + (BOOL)mayResendAfterAuthFailureForMethod:(nullable NSString *)method;
++ (BOOL)shouldCoalesceMethod:(nullable NSString *)method;
 + (BOOL)isRetryableNetworkError:(nullable NSError *)error;
 + (NSUInteger)networkRetryCountForMethod:(nullable NSString *)method;
 

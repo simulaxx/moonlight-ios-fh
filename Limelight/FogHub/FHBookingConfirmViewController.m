@@ -6,6 +6,10 @@
 
 #import "FHBookingConfirmViewController.h"
 #import "FHActions.h"
+#import "FHBalanceViewController.h"
+#import "FHClient.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
 
 typedef NS_ENUM(NSInteger, FHBookSection) {
     FHBookSectionParams = 0,
@@ -14,7 +18,7 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
     FHBookSectionCount,
 };
 
-@interface FHBookingConfirmViewController () <UIAdaptivePresentationControllerDelegate, UITextFieldDelegate>
+@interface FHBookingConfirmViewController () <UIAdaptivePresentationControllerDelegate, UITextFieldDelegate, FHGamepadNavigable>
 @property (nonatomic, strong) FHPlayInfo *playInfo;
 @property (nonatomic) NSInteger pcId;
 @property (nonatomic, copy) NSString *pcName;
@@ -46,7 +50,7 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
 
         if (manualPinMode) {
             _pinField = [UITextField new];
-            _pinField.placeholder = @"PIN из Moonlight (4 цифры)";
+            _pinField.placeholder = @"PIN-код (4 цифры)";
             _pinField.keyboardType = UIKeyboardTypeNumberPad;
             _pinField.clearButtonMode = UITextFieldViewModeWhileEditing;
             _pinField.text = initialPin ?: @"";
@@ -60,8 +64,10 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-                                                                                         target:self action:@selector(cancelTapped)];
+    self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemCancel
+                                                                              gamepadAction:FHGamepadActionBack
+                                                                                     target:self
+                                                                                   selector:@selector(cancelTapped)];
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     self.navigationController.presentationController.delegate = self;
     [self rebuildRows];
@@ -100,6 +106,58 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
     return YES;
 }
 
+- (BOOL)canSpendBonusMinutes {
+    FHPlayInfo *info = self.playInfo;
+    if (!info || info.bonusMinutes <= 0) return NO;
+    return !info.hasCanUseBonus || info.canUseBonus;
+}
+
+- (nullable NSNumber *)activeInsecurePriceKopecks {
+    FHPlayInfo *info = self.playInfo;
+    if (!info) return nil;
+    if (info.priceInsecureKopecks != nil && info.priceInsecureKopecks.longLongValue > 0) {
+        return info.priceInsecureKopecks;
+    }
+    if (info.pc.priceInsecureKopecks != nil && info.pc.priceInsecureKopecks.longLongValue > 0) {
+        return info.pc.priceInsecureKopecks;
+    }
+    return nil;
+}
+
+- (NSInteger)estimatedPlayableMinutes {
+    FHPlayInfo *info = self.playInfo;
+    if (!info) return -1;
+    NSNumber *insecPrice = [self activeInsecurePriceKopecks];
+    int64_t activePrice = (self.insecure && insecPrice != nil) ? insecPrice.longLongValue : info.priceKopecks;
+    if (activePrice <= 0) return -1;
+    NSInteger paidMins = info.balanceKopecks > 0 ? (NSInteger)((info.balanceKopecks * 60LL) / activePrice) : 0;
+    NSInteger bonusMins = (self.useBonus && [self canSpendBonusMinutes]) ? info.bonusMinutes : 0;
+    return paidMins + bonusMins;
+}
+
+- (BOOL)isBalanceLow {
+    NSInteger mins = [self estimatedPlayableMinutes];
+    return (mins >= 0 && mins < 10);
+}
+
+- (void)openTopUpTapped {
+    FHBalanceViewController *bal = [FHBalanceViewController new];
+    __weak FHBookingConfirmViewController *weakSelf = self;
+    bal.onBalanceChange = ^{
+        FHBookingConfirmViewController *s = weakSelf;
+        if (!s) return;
+        NSNumber *gid = s.playInfo.gameId > 0 ? @(s.playInfo.gameId) : nil;
+        [[FHClient shared] fetchPlayInfoForPc:s.pcId gameId:gid resume:!s.manualPinMode completion:^(FHPlayInfo *updated, NSError *err) {
+            FHBookingConfirmViewController *s2 = weakSelf;
+            if (!s2 || !updated) return;
+            s2.playInfo = updated;
+            [s2 rebuildRows];
+            [s2.tableView reloadData];
+        }];
+    };
+    [self.navigationController pushViewController:bal animated:YES];
+}
+
 - (void)rebuildRows {
     FHPlayInfo *info = self.playInfo;
     NSMutableArray *rows = [NSMutableArray array];
@@ -107,8 +165,9 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
 
     NSString *gameTitle = @"По умолчанию";
     if (info.game.name.length) {
-        gameTitle = info.game.launcherType.length
-            ? [NSString stringWithFormat:@"%@ (%@)", info.game.name, info.game.launcherType]
+        NSString *meta = [info.game pcGameMetadataSummary];
+        gameTitle = meta.length
+            ? [NSString stringWithFormat:@"%@ (%@)", info.game.name, meta]
             : info.game.name;
     } else if (info.gameId > 0) {
         gameTitle = [NSString stringWithFormat:@"Игра #%ld", (long)info.gameId];
@@ -117,7 +176,7 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
 
     NSString *modeText;
     if (self.manualPinMode) {
-        modeText = @"С вашим PIN из Moonlight";
+        modeText = @"С вашим PIN-кодом";
     } else if (info.resume && !info.requiresPin) {
         modeText = @"Продолжить (без PIN, если ПК сопряжён)";
     } else {
@@ -129,40 +188,64 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
         NSString *trimmedUrl = [info.urlMoonlight stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
         NSString *addr = [FHActions plainAddress:trimmedUrl];
         if (addr.length > 0) {
-            [rows addObject:@[@"Адрес Moonlight", addr]];
+            [rows addObject:@[@"Адрес сервера", addr]];
         }
     }
 
-    int64_t activePrice = (self.insecure && info.pc.priceInsecureKopecks != nil && info.pc.priceInsecureKopecks.longLongValue > 0)
-        ? info.pc.priceInsecureKopecks.longLongValue
+    NSNumber *insecPrice = [self activeInsecurePriceKopecks];
+    int64_t activePrice = (self.insecure && insecPrice != nil)
+        ? insecPrice.longLongValue
         : info.priceKopecks;
     NSString *priceText = activePrice > 0
         ? [NSString stringWithFormat:@"%@ ₽/час%@", [FHPc formatKopecks:activePrice], (self.insecure ? @" (insecure)" : @"")]
         : @"по тарифу ПК";
     [rows addObject:@[@"Тариф", priceText]];
 
-    if (info.allowInsecure && info.pc.priceInsecureKopecks != nil && info.pc.priceInsecureKopecks.longLongValue > 0) {
-        [rows addObject:@[@"Цена insecure", [NSString stringWithFormat:@"%@ ₽/час", [FHPc formatKopecks:info.pc.priceInsecureKopecks.longLongValue]]]];
+    if (info.allowInsecure && insecPrice != nil) {
+        [rows addObject:@[@"Цена insecure", [NSString stringWithFormat:@"%@ ₽/час", [FHPc formatKopecks:insecPrice.longLongValue]]]];
     }
 
     [rows addObject:@[@"Баланс", [NSString stringWithFormat:@"%@ ₽", [FHUser formatBalanceKopecks:info.balanceKopecks]]]];
-    [rows addObject:@[@"Бонусные минуты", [NSString stringWithFormat:@"%ld мин", (long)info.bonusMinutes]]];
+    NSInteger estMins = [self estimatedPlayableMinutes];
+    if (estMins >= 0) {
+        NSString *estText;
+        if (estMins < 1) {
+            estText = @"недостаточно средств";
+        } else if (estMins >= 60) {
+            NSInteger h = estMins / 60;
+            NSInteger m = estMins % 60;
+            estText = m > 0 ? [NSString stringWithFormat:@"~%ld ч %ld мин", (long)h, (long)m]
+                            : [NSString stringWithFormat:@"~%ld ч", (long)h];
+        } else {
+            estText = [NSString stringWithFormat:@"~%ld мин", (long)estMins];
+        }
+        [rows addObject:@[@"Хватит примерно на", estText]];
+    }
+    BOOL canSpendBonus = [self canSpendBonusMinutes];
+    if (info.bonusMinutes > 0 && !canSpendBonus) {
+        [rows addObject:@[@"Бонусные минуты", [NSString stringWithFormat:@"%ld мин (нельзя списать на этом ПК)", (long)info.bonusMinutes]]];
+    } else {
+        [rows addObject:@[@"Бонусные минуты", [NSString stringWithFormat:@"%ld мин", (long)info.bonusMinutes]]];
+    }
     self.paramRows = rows;
 
     NSMutableArray *opts = [NSMutableArray array];
     if (self.manualPinMode) [opts addObject:@1];
-    if (info.bonusMinutes > 0) [opts addObject:@2];
+    if (canSpendBonus) [opts addObject:@2];
     if (info.allowInsecure) [opts addObject:@3];
     self.optionKinds = opts;
 }
 
 - (void)switchChanged:(UISwitch *)sw {
+    [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
     if (sw.tag == 2) {
         self.useBonus = sw.isOn;
+        [self rebuildRows];
+        [self.tableView reloadData];
     } else if (sw.tag == 3) {
         self.insecure = sw.isOn;
         [self rebuildRows];
-        [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:FHBookSectionParams] withRowAnimation:UITableViewRowAnimationNone];
+        [self.tableView reloadData];
     }
 }
 
@@ -174,7 +257,7 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
     switch (section) {
         case FHBookSectionParams: return (NSInteger)self.paramRows.count;
         case FHBookSectionOptions: return (NSInteger)self.optionKinds.count;
-        case FHBookSectionConfirm: return 1;
+        case FHBookSectionConfirm: return [self isBalanceLow] ? 2 : 1;
         default: return 0;
     }
 }
@@ -187,14 +270,15 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if (section == FHBookSectionOptions && self.optionKinds.count > 0) {
-        if (self.playInfo.bonusMinutes > 0 && self.playInfo.allowInsecure) {
-            return @"Бонусы по умолчанию накапливаются (переключатель выключен). Режим insecure доступен для этого ПК.";
+        BOOL canSpendBonus = [self canSpendBonusMinutes];
+        if (canSpendBonus && self.playInfo.allowInsecure) {
+            return @"Бонусы по умолчанию накапливаются (переключатель выключен). Режим insecure передаёт видеопоток без шифрования и иногда стоит дешевле.";
         }
-        if (self.playInfo.bonusMinutes > 0) {
+        if (canSpendBonus) {
             return @"По умолчанию бонусные минуты накапливаются (переключатель выключен).";
         }
         if (self.playInfo.allowInsecure) {
-            return @"Для этого ПК разрешён режим insecure.";
+            return @"Режим insecure передаёт видеопоток без шифрования и иногда стоит дешевле.";
         }
     }
     if (section == FHBookSectionConfirm) {
@@ -238,13 +322,19 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
         [sw removeTarget:nil action:NULL forControlEvents:UIControlEventValueChanged];
         sw.tag = kind;
         if (kind == 2) {
-            cell.textLabel.text = [NSString stringWithFormat:@"Списать бонусные минуты (%ld мин)", (long)self.playInfo.bonusMinutes];
-            cell.detailTextLabel.text = @"Выкл - накапливать";
+            cell.textLabel.text = self.playInfo.bonusUseLabel.length > 0
+                ? self.playInfo.bonusUseLabel
+                : [NSString stringWithFormat:@"Списать бонусные минуты (%ld мин)", (long)self.playInfo.bonusMinutes];
+            cell.detailTextLabel.text = self.playInfo.bonusKeepLabel.length > 0
+                ? [NSString stringWithFormat:@"Выкл: %@", self.playInfo.bonusKeepLabel]
+                : @"Выкл: накапливать";
             sw.on = self.useBonus;
         } else {
             cell.textLabel.text = @"Режим insecure";
-            NSString *pInsec = [self.playInfo.pc formattedInsecurePricePerHour];
-            cell.detailTextLabel.text = pInsec ? [NSString stringWithFormat:@"Тариф insecure: %@", pInsec] : nil;
+            NSNumber *insecPrice = [self activeInsecurePriceKopecks];
+            cell.detailTextLabel.text = insecPrice
+                ? [NSString stringWithFormat:@"Без шифрования потока · %@ ₽/ч", [FHPc formatKopecks:insecPrice.longLongValue]]
+                : @"Без шифрования видеопотока";
             sw.on = self.insecure;
         }
         cell.textLabel.numberOfLines = 2;
@@ -254,10 +344,23 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
         return cell;
     }
 
+    if ([self isBalanceLow] && ip.row == 0) {
+        UITableViewCell *topup = [tableView dequeueReusableCellWithIdentifier:@"topup"]
+            ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"topup"];
+        UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
+        cfg.text = @"Пополнить баланс";
+        cfg.image = [UIImage systemImageNamed:@"rublesign.circle.fill"];
+        cfg.textProperties.color = self.view.tintColor;
+        cfg.imageProperties.tintColor = self.view.tintColor;
+        topup.contentConfiguration = cfg;
+        topup.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+        return topup;
+    }
+
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"go"]
         ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"go"];
     cell.textLabel.text = self.manualPinMode ? @"Забронировать" : @"Забронировать и подключить";
-    cell.textLabel.textColor = [UIColor systemRedColor];
+    cell.textLabel.textColor = [UIColor systemGreenColor];
     cell.textLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     cell.textLabel.textAlignment = NSTextAlignmentCenter;
     return cell;
@@ -266,6 +369,10 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tableView deselectRowAtIndexPath:ip animated:YES];
     if (ip.section != FHBookSectionConfirm) return;
+    if ([self isBalanceLow] && ip.row == 0) {
+        [self openTopUpTapped];
+        return;
+    }
     if (self.confirmed) return;
     NSString *pin = nil;
     if (self.manualPinMode) {
@@ -275,13 +382,14 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
             UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Неверный PIN"
                                                                        message:@"Введите ровно 4 цифры PIN из диалога сопряжения Moonlight."
                                                                 preferredStyle:UIAlertControllerStyleAlert];
-            [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+            [a addAction:[UIAlertAction fh_actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
             [self presentViewController:a animated:YES completion:nil];
             return;
         }
         pin = trimmed;
     }
     [self.view endEditing:YES];
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
     self.confirmed = YES;
     tableView.allowsSelection = NO;
     self.view.userInteractionEnabled = NO;
@@ -291,6 +399,19 @@ typedef NS_ENUM(NSInteger, FHBookSection) {
     if (cb) {
         cb(self.useBonus, self.insecure, pin, self.navigationController);
     }
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionBack) {
+        if (self.pinField.isFirstResponder) {
+            return NO;
+        }
+        [self cancelTapped];
+        return YES;
+    }
+    return NO;
 }
 
 @end

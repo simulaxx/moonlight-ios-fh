@@ -8,8 +8,16 @@
 
 #import <UIKit/UIKit.h>
 #import "AppDelegate.h"
+#if !TARGET_OS_TV
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
+#endif
 
+#if !TARGET_OS_TV
+@interface SettingsViewController : UIViewController <FHGamepadNavigable>
+#else
 @interface SettingsViewController : UIViewController
+#endif
 @property (strong, nonatomic) IBOutlet UILabel *bitrateLabel;
 @property (strong, nonatomic) IBOutlet UISlider *bitrateSlider;
 @property (strong, nonatomic) IBOutlet UISegmentedControl *framerateSelector;

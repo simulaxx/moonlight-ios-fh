@@ -1,5 +1,4 @@
 {
-  "originHash" : "f17bf6f1131c7255a75ffd6a989b69573cb49c332e612dffb429905d8d7afe72",
   "pins" : [
     {
       "identity" : "openssl-package",
@@ -9,7 +8,16 @@
         "revision" : "a3809db22a45e3ff658377a24da252982a306b9b",
         "version" : "3.6.3000"
       }
+    },
+    {
+      "identity" : "sentry-cocoa",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/getsentry/sentry-cocoa.git",
+      "state" : {
+        "revision" : "f196cbb98e0388381d57908f2f5a9bdc385cde68",
+        "version" : "8.58.4"
+      }
     }
   ],
-  "version" : 3
+  "version" : 2
 }

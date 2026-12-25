@@ -134,7 +134,7 @@ static NSTimeInterval FHRateLimitWaitSeconds(BOOL is429) {
 @property (nonatomic) BOOL balanceDroppedFromInitial;
 @property (nonatomic) BOOL bonusExhaustedObserved;
 
-@property (nonatomic) BOOL hasKnownRemaining;
+@property (nonatomic, readwrite) BOOL hasKnownRemaining;
 @property (nonatomic) double serverAnchorRemainingMinutes;
 @property (nonatomic) NSTimeInterval serverAnchorUptime;
 @property (nonatomic) double lastRemainingMinutes;
@@ -164,6 +164,19 @@ static NSTimeInterval FHRateLimitWaitSeconds(BOOL is429) {
         _candidateInsecurePriceByPc = [NSMutableDictionary dictionary];
     }
     return self;
+}
+
+- (NSInteger)currentRemainingMinutes {
+    if (!self.hasKnownRemaining) return -1;
+    return (self.lastRemainingMinutes <= 0.0) ? 0 : MAX(1, (NSInteger)ceil(self.lastRemainingMinutes));
+}
+
+- (NSInteger)resolvedPcId {
+    return self.pcId;
+}
+
+- (NSInteger)resolvedSessionId {
+    return self.sessionId;
 }
 
 - (void)dealloc {

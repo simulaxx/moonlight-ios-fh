@@ -18,6 +18,8 @@
 #import "TemporaryHost.h"
 #import "FHDiagLog.h"
 #import "FHLogViewController.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
 
 static const NSTimeInterval kPostDelayAfterPairRequest = 1.5;   // Пауза, чтобы getservercert успел дойти до Sunshine до отправки брони.
 static const NSTimeInterval kPairWatchdog = 60;
@@ -33,12 +35,15 @@ static const NSTimeInterval kResumePollInterval = 3;
 - (BOOL)ready { return self.discover != nil && self.clientCert != nil; }
 @end
 
-@interface FHPairProgressViewController : UIViewController
+@interface FHPairProgressViewController : UIViewController <FHGamepadNavigable>
 @property (nonatomic, strong) UILabel *titleLabel, *stepsLabel, *messageLabel, *pinLabel;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
 @property (nonatomic, strong) UIStackView *buttonStack;
+@property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) id keepAlive;   // Удерживает FHAutoPair в памяти, пока открыт экран.
 @property (nonatomic, strong) NSMutableArray<void (^)(void)> *buttonActions;
+@property (nonatomic, weak, nullable) UIButton *focusedButton;
+@property (nonatomic, weak, nullable) UIButton *backButton;
 @end
 
 @implementation FHPairProgressViewController
@@ -71,6 +76,7 @@ static const NSTimeInterval kResumePollInterval = 3;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     UIScrollView *scroll = [UIScrollView new];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    self.scrollView = scroll;
     [self.view addSubview:scroll];
     [scroll addSubview:stack];
     UILayoutGuide *g = self.view.safeAreaLayoutGuide;
@@ -90,33 +96,144 @@ static const NSTimeInterval kResumePollInterval = 3;
 
 - (void)showButtons:(NSArray<NSArray *> *)specs {   // Формат элемента: @[заголовок, @(стиль), обработчик].
     if (!self.buttonStack) return;
+    NSString *prevTitle = self.focusedButton.configuration.title;
+    if (self.focusedButton) {
+        [FHGamepadService applyFocusHighlight:NO toView:self.focusedButton cornerRadius:0.0];
+        self.focusedButton = nil;
+    }
+    self.backButton = nil;
     for (UIView *v in self.buttonStack.arrangedSubviews) { [self.buttonStack removeArrangedSubview:v]; [v removeFromSuperview]; }
     [self.buttonActions removeAllObjects];
+    UIButton *restoredFocus = nil;
     for (NSArray *spec in specs) {
         UIButtonConfiguration *cfg;
         NSInteger style = [spec[1] integerValue];
         if (style == 2) { cfg = [UIButtonConfiguration filledButtonConfiguration]; cfg.baseBackgroundColor = [UIColor systemRedColor]; }
         else if (style == 1) cfg = [UIButtonConfiguration filledButtonConfiguration];
         else cfg = [UIButtonConfiguration grayButtonConfiguration];
-        cfg.title = spec[0];
+        NSString *title = spec[0];
+        cfg.title = title;
         cfg.buttonSize = UIButtonConfigurationSizeLarge;
         UIButton *b = [UIButton buttonWithConfiguration:cfg primaryAction:nil];
         b.tag = (NSInteger)self.buttonActions.count;
         [self.buttonActions addObject:[spec[2] copy]];
         [b addTarget:self action:@selector(tapped:) forControlEvents:UIControlEventTouchUpInside];
+        if (style == 1) {
+            [FHGamepadGlyphView attachGlyph:FHGamepadActionConfirm toButton:b];
+        } else if ([title isEqualToString:@"Отмена"] || [title isEqualToString:@"Закрыть"] || [title isEqualToString:@"Оставить сессию"]) {
+            [FHGamepadGlyphView attachGlyph:FHGamepadActionBack toButton:b];
+            self.backButton = b;
+        }
         [self.buttonStack addArrangedSubview:b];
+        if (prevTitle.length > 0 && [title isEqualToString:prevTitle]) {
+            restoredFocus = b;
+        }
     }
+    self.focusedButton = restoredFocus;
+    [self syncGamepadFocusHighlight];
 }
 
 - (void)setButtonsEnabled:(BOOL)enabled {
     for (UIView *v in self.buttonStack.arrangedSubviews) {
         if ([v isKindOfClass:[UIButton class]]) ((UIButton *)v).enabled = enabled;
     }
+    [self syncGamepadFocusHighlight];
 }
 
 - (void)tapped:(UIButton *)b {
     if (!b.enabled) return;
     if ((NSUInteger)b.tag < self.buttonActions.count) self.buttonActions[b.tag]();
+}
+
+- (NSArray<UIButton *> *)visibleFocusableButtons {
+    NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
+    for (UIView *v in self.buttonStack.arrangedSubviews) {
+        if ([v isKindOfClass:[UIButton class]]) {
+            UIButton *b = (UIButton *)v;
+            if (!b.hidden && b.alpha > 0.01 && b.enabled) {
+                [buttons addObject:b];
+            }
+        }
+    }
+    return buttons;
+}
+
+- (void)applyGamepadFocusToButton:(nullable UIButton *)button {
+    if (self.focusedButton && self.focusedButton != button) {
+        [FHGamepadService applyFocusHighlight:NO toView:self.focusedButton cornerRadius:0.0];
+    }
+    self.focusedButton = button;
+    if (button != nil && [FHGamepadService shared].isConnected) {
+        [FHGamepadService applyFocusHighlight:YES toView:button cornerRadius:10.0];
+        if (self.scrollView) {
+            CGRect rect = [self.scrollView convertRect:button.bounds fromView:button];
+            [self.scrollView scrollRectToVisible:CGRectInset(rect, 0, -12) animated:YES];
+        }
+    }
+}
+
+- (void)syncGamepadFocusHighlight {
+    if (![FHGamepadService shared].isConnected) {
+        if (self.focusedButton) {
+            [FHGamepadService applyFocusHighlight:NO toView:self.focusedButton cornerRadius:0.0];
+        }
+        return;
+    }
+    NSArray<UIButton *> *buttons = [self visibleFocusableButtons];
+    if (buttons.count == 0) {
+        if (self.focusedButton) {
+            [FHGamepadService applyFocusHighlight:NO toView:self.focusedButton cornerRadius:0.0];
+            self.focusedButton = nil;
+        }
+        return;
+    }
+    UIButton *target = (self.focusedButton && [buttons containsObject:self.focusedButton]) ? self.focusedButton : buttons.firstObject;
+    [self applyGamepadFocusToButton:target];
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadDirection:(FHGamepadDirection)direction {
+    if (direction != FHGamepadDirectionUp && direction != FHGamepadDirectionDown) {
+        return NO;
+    }
+    NSArray<UIButton *> *buttons = [self visibleFocusableButtons];
+    if (buttons.count == 0) return YES;
+
+    NSUInteger idx = self.focusedButton ? [buttons indexOfObject:self.focusedButton] : NSNotFound;
+    NSUInteger nextIdx = 0;
+    if (idx == NSNotFound) {
+        nextIdx = 0;
+    } else if (direction == FHGamepadDirectionDown) {
+        nextIdx = MIN(buttons.count - 1, idx + 1);
+    } else {
+        nextIdx = (idx > 0) ? (idx - 1) : 0;
+    }
+    [self applyGamepadFocusToButton:buttons[nextIdx]];
+    return YES;
+}
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionConfirm) {
+        NSArray<UIButton *> *buttons = [self visibleFocusableButtons];
+        UIButton *target = (self.focusedButton && [buttons containsObject:self.focusedButton]) ? self.focusedButton : buttons.firstObject;
+        if (target) {
+            [self tapped:target];
+        }
+        return YES;
+    }
+    if (action == FHGamepadActionBack) {
+        if (self.backButton && self.backButton.enabled && !self.backButton.hidden) {
+            [self tapped:self.backButton];
+        }
+        // Не отдаём Back дальше, чтобы экран прогресса не закрывался во время брони.
+        return YES;
+    }
+    return NO;
+}
+
+- (void)fh_gamepadStateDidChange {
+    [self syncGamepadFocusHighlight];
 }
 
 @end
@@ -141,7 +258,10 @@ static const NSTimeInterval kResumePollInterval = 3;
 @property (nonatomic) BOOL savedHost;
 @property (nonatomic) BOOL recheckInProgress;
 @property (nonatomic) BOOL endSessionInProgress;
+@property (nonatomic) BOOL autoOpenScheduled;
+@property (nonatomic) BOOL autoOpenCancelled;
 @property (nonatomic, copy, nullable) NSString *actionNote;
+@property (nonatomic, copy, nullable) NSString *microphoneURL;
 @end
 
 @implementation FHAutoPair
@@ -165,7 +285,7 @@ static const NSTimeInterval kResumePollInterval = 3;
         return;
     }
     if (![FHMoonlightBridge shared].ready) {
-        [FHActions showError:@"Главный экран Moonlight ещё не готов. Закройте FogHub и попробуйте снова." from:vc];
+        [FHActions showError:@"Модуль стрима ещё не готов. Повторите попытку через пару секунд." from:vc];
         if (completion) completion(NO);
         return;
     }
@@ -258,6 +378,16 @@ static const NSTimeInterval kResumePollInterval = 3;
     if (p) [FHLogViewController presentFrom:p];
 }
 
+- (NSString *)checklistTextForState:(FHFlowState)s {
+    NSString *s1 = (s == FHFlowResolvingAddress || s == FHFlowAddingHost) ? @"•" : ((s == FHFlowFailedNotBooked && self.flow.bookingPosts == 0) ? @"×" : @"✓");
+    NSString *s2 = @"○";
+    if (s == FHFlowStartingPairing || s == FHFlowBooking || s == FHFlowWaitingForPair) s2 = @"•";
+    else if (s == FHFlowDone) s2 = @"✓";
+    else if (s == FHFlowFailedBooked || s == FHFlowOutcomeUnknown || (s == FHFlowFailedNotBooked && self.flow.bookingPosts > 0)) s2 = @"×";
+    NSString *s3 = (s == FHFlowDone) ? @"✓" : @"○";
+    return [NSString stringWithFormat:@"%@  Проверка ПК и адреса\n%@  Бронь и сопряжение\n%@  Готовность к запуску", s1, s2, s3];
+}
+
 - (void)render {
     FHPairProgressViewController *p = self.ui;
     if (!p || self.flow.sessionEnded) return;
@@ -266,11 +396,13 @@ static const NSTimeInterval kResumePollInterval = 3;
     BOOL terminal = (s == FHFlowDone || s == FHFlowFailedNotBooked || s == FHFlowFailedBooked || s == FHFlowOutcomeUnknown);
     BOOL busyAction = self.recheckInProgress || self.endSessionInProgress;
     p.title = s == FHFlowDone ? self.name : @"Подключение";
-    p.titleLabel.text = s == FHFlowDone ? [NSString stringWithFormat:@"✅ %@ готов", self.name] : [FHBookingFlow titleForState:s];
+    p.titleLabel.text = s == FHFlowDone ? [NSString stringWithFormat:@"%@ готов", self.name] : [FHBookingFlow titleForState:s];
     p.spinner.hidden = terminal && !busyAction;
     if (!p.spinner.hidden) [p.spinner startAnimating];
     p.pinLabel.text = (self.flow.pin && !self.flow.hostWasAlreadyPaired && !terminal) ? [NSString stringWithFormat:@"PIN %@", self.flow.pin] : nil;
     p.pinLabel.hidden = p.pinLabel.text == nil;
+    p.stepsLabel.text = [self checklistTextForState:s];
+    p.stepsLabel.hidden = NO;
     NSString *note = nil;
     switch (s) {
         case FHFlowFailedNotBooked:
@@ -279,13 +411,13 @@ static const NSTimeInterval kResumePollInterval = 3;
                 : [NSString stringWithFormat:@"Сервер не создал сессию.\n%@", self.flow.message ?: @""];
             break;
         case FHFlowOutcomeUnknown:
-            note = [NSString stringWithFormat:@"%@\n\nНе удалось доказать, началась ли сессия. Проверьте список сессий; если сессия идёт и не нужна - завершите её.", self.flow.message ?: @""];
+            note = [NSString stringWithFormat:@"%@\n\nНе удалось подтвердить, началась ли сессия. Проверьте раздел «Сессии» и завершите её, если она активна.", self.flow.message ?: @""];
             break;
         case FHFlowFailedBooked: note = [NSString stringWithFormat:@"%@\n\nСессия на FogHub уже идёт и тратит баланс. Завершите её, если не будете играть.", self.flow.message ?: @""]; break;
         case FHFlowBooking: note = @"Не закрывайте экран: отправлена бронь, жду ответа сервера."; break;
-        case FHFlowWaitingForPair: note = self.flow.resumeMode ? @"Не закрывайте экран: идёт платная сессия, жду, пока ПК станет доступен (~30 с)."
+        case FHFlowWaitingForPair: note = self.flow.resumeMode ? @"Не закрывайте экран: идёт платная сессия, жду готовность ПК (~30 с)."
                                                                : @"Не закрывайте экран: идёт платная сессия, жду сопряжения."; break;
-        case FHFlowDone: note = @"ПК сохранён в Moonlight как сопряжённый. «Открыть ПК» - сразу список приложений. «Закрыть» не завершает сессию."; break;
+        case FHFlowDone: note = @"ПК готов к игре. Закрытие этого экрана не останавливает платную сессию."; break;
         default: note = @"До брони ничего не списывается."; break;
     }
     if (self.actionNote.length > 0) {
@@ -298,18 +430,43 @@ static const NSTimeInterval kResumePollInterval = 3;
 
     __weak FHAutoPair *weakSelf = self;
     __weak FHPairProgressViewController *weakP = p;
-    void (^close)(void) = ^{ [weakP dismissViewControllerAnimated:YES completion:nil]; };
+    void (^close)(void) = ^{
+        weakSelf.autoOpenCancelled = YES;
+        [weakP dismissViewControllerAnimated:YES completion:nil];
+    };
     if (s == FHFlowDone) {
-        [p showButtons:@[
-            @[@"Открыть ПК", @1, ^{
-                TemporaryHost *h = weakSelf.host;
-                if (h && [FHMoonlightBridge shared].openHost) [FHMoonlightBridge shared].openHost(h);
-                else [weakP dismissViewControllerAnimated:YES completion:nil];
-            }],
-            @[@"Завершить сессию", @2, ^{ [weakSelf endSession]; }],
-            @[@"Журнал", @0, ^{ [weakSelf showJournal]; }],
+        if (!self.autoOpenScheduled) {
+            self.autoOpenScheduled = YES;
+            [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                FHAutoPair *s2 = weakSelf;
+                if (!s2 || s2.autoOpenCancelled || s2.flow.sessionEnded || s2.flow.state != FHFlowDone) return;
+                if (!s2.ui || !s2.ui.view.window) return;
+                TemporaryHost *h = s2.host;
+                if (h && [FHMoonlightBridge shared].openHost) {
+                    [FHMoonlightBridge shared].openHost(h);
+                }
+            });
+        }
+        NSMutableArray<NSArray *> *buttons = [NSMutableArray arrayWithObject:@[@"Открыть ПК", @1, ^{
+            weakSelf.autoOpenCancelled = YES;
+            TemporaryHost *h = weakSelf.host;
+            if (h && [FHMoonlightBridge shared].openHost) [FHMoonlightBridge shared].openHost(h);
+            else [weakP dismissViewControllerAnimated:YES completion:nil];
+        }]];
+        NSString *micURL = self.microphoneURL;
+        if ([FHActions isValidMicrophoneURLString:micURL]) {
+            [buttons addObject:@[@"Подключить микрофон", @0, ^{
+                weakSelf.autoOpenCancelled = YES;
+                FHPairProgressViewController *vc = weakP;
+                if (vc) [FHActions openMicrophoneURLString:micURL from:vc];
+            }]];
+        }
+        [buttons addObjectsFromArray:@[
+            @[@"Завершить сессию", @2, ^{ weakSelf.autoOpenCancelled = YES; [weakSelf endSession]; }],
             @[@"Закрыть", @0, close],
         ]];
+        [p showButtons:buttons];
     } else if (s == FHFlowFailedBooked) {
         [p showButtons:@[
             @[@"Завершить сессию", @2, ^{ [weakSelf endSession]; }],
@@ -382,7 +539,7 @@ static const NSTimeInterval kResumePollInterval = 3;
                     if (!s2 || s2.flow.state != FHFlowResolvingAddress) return;
                     NSString *addr = [FHAutoPair normalizedPlainAddress:rawAddr];
                     if (addr.length) {
-                        [s2 step:[NSString stringWithFormat:(fromApi ? @"• Адрес Moonlight (API): %@" : @"• Адрес Moonlight: %@"), addr]];
+                        [s2 step:[NSString stringWithFormat:(fromApi ? @"• Адрес ПК (API): %@" : @"• Адрес ПК: %@"), addr]];
                     }
                     if (info.resume && !info.requiresPin) {
                         [s2 perform:[s2.flow resumeOffered:addr pairedHere:NO]];
@@ -414,23 +571,23 @@ static const NSTimeInterval kResumePollInterval = 3;
         case FHFlowActionAddHost: {
             NSString *addr = self.flow.address ?: @"";
             if (addr.length == 0) {
-                [self perform:[self.flow hostAdded:NO error:@"Нет адреса Moonlight"]];
+                [self perform:[self.flow hostAdded:NO error:@"Нет адреса игрового ПК"]];
                 break;
             }
-            [self step:@"• Проверяю ПК (serverinfo) и добавляю в Moonlight…"];
+            [self step:@"• Проверяю доступность ПК…"];
             [FHMoonlightBridge shared].discover(addr, ^(TemporaryHost *host, NSString *error) {
                 dispatch_async(dispatch_get_main_queue(), ^{
                     FHAutoPair *s = weakSelf; if (!s) return;
                     s.host = host;
                     if (host) [s step:[NSString stringWithFormat:@"• ПК «%@» отвечает", host.name ?: @"?"]];
-                    [s perform:[s.flow hostAdded:(host != nil) error:(host ? nil : [NSString stringWithFormat:@"ПК не отвечает Moonlight: %@", error ?: @"нет ответа"])]];
+                    [s perform:[s.flow hostAdded:(host != nil) error:(host ? nil : [NSString stringWithFormat:@"ПК не отвечает: %@", error ?: @"нет ответа"])]];
                 });
             });
             break;
         }
 
         case FHFlowActionStartPairing: {
-            [self step:@"• Запускаю сопряжение Moonlight…"];
+            [self step:@"• Запускаю сопряжение с ПК…"];
             // Фоновый опрос хостов ломает сопряжение, поэтому сначала останавливаем его.
             void (^pause)(void) = [FHMoonlightBridge shared].pauseDiscovery;
             self.discoveryPaused = (pause != nil);
@@ -478,14 +635,14 @@ static const NSTimeInterval kResumePollInterval = 3;
                 [s perform:[s.flow watchdogFired]];
             });
             if (self.flow.resumeMode) {
-                [self step:@"• Ожидаю готовность ПК (~30 с) - проверяю каждые 3 с…"];
+                [self step:@"• Ожидаю готовность ПК (~30 с), проверяю каждые 3 с…"];
                 [self pollHostReady:token];
             }
             break;
         }
 
         case FHFlowActionSavePairedHost: {
-            [self step:self.flow.resumeMode ? @"• ПК снова доступен в Moonlight" : @"• Сопряжение завершено"];
+            [self step:self.flow.resumeMode ? @"• ПК снова доступен для подключения" : @"• Сопряжение завершено"];
             [self savePairedHostOnce];
             break;
         }
@@ -520,7 +677,7 @@ static const NSTimeInterval kResumePollInterval = 3;
     NSString *apiAddr = [FHAutoPair normalizedPlainAddress:info.urlMoonlight];
     if (apiAddr.length) {
         [[FHClient shared] rememberMoonlightAddress:apiAddr forPc:self.pcId];
-        [self step:[NSString stringWithFormat:@"• Адрес Moonlight (API): %@", apiAddr]];
+        [self step:[NSString stringWithFormat:@"• Адрес ПК (API): %@", apiAddr]];
         [self continuePrepareWithAddress:apiAddr fromApi:YES error:nil];
         return;
     }
@@ -536,7 +693,7 @@ static const NSTimeInterval kResumePollInterval = 3;
 - (void)continuePrepareWithAddress:(nullable NSString *)addr fromApi:(BOOL)fromApi error:(nullable NSError *)addrErr {
     FHPlayInfo *info = self.currentPlayInfo;
     if (!info.resume || info.requiresPin) {
-        if (!fromApi && addr.length) [self step:[NSString stringWithFormat:@"• Адрес Moonlight: %@", addr]];
+        if (!fromApi && addr.length) [self step:[NSString stringWithFormat:@"• Адрес ПК: %@", addr]];
         [self perform:[self.flow playInfoReadyWithAddress:addr error:addrErr.localizedDescription]];
         return;
     }
@@ -547,7 +704,7 @@ static const NSTimeInterval kResumePollInterval = 3;
     }
     TemporaryHost *h = [FHMoonlightBridge shared].hostForAddress ? [FHMoonlightBridge shared].hostForAddress(addr) : nil;
     BOOL paired = h != nil && h.pairState == PairStatePaired && h.serverCert != nil;
-    [self step:[NSString stringWithFormat:@"• Адрес ПК: %@; в Moonlight %@", addr,
+    [self step:[NSString stringWithFormat:@"• Адрес ПК: %@; на устройстве %@", addr,
                 !h ? @"такого ПК нет" : paired ? @"ПК уже сопряжён" : @"ПК есть, но не сопряжён"]];
     if (paired || h || ![FHMoonlightBridge shared].discover) {
         if (paired) self.host = h;
@@ -584,6 +741,10 @@ static const NSTimeInterval kResumePollInterval = 3;
             [[FHClient shared] fetchPlaySuccessForPc:s.pcId withResume:useResume completion:^(FHPlaySuccess *confirmed, NSInteger st, NSError *e2) {
                 FHAutoPair *s2 = weakSelf; if (!s2) return;
                 FHPlaySuccess *finalPs = confirmed ?: ps;
+                NSString *micURL = finalPs.urlMicrophone.length > 0 ? finalPs.urlMicrophone : ps.urlMicrophone;
+                if ([FHActions isValidMicrophoneURLString:micURL]) {
+                    s2.microphoneURL = micURL;
+                }
                 FHSession *ses = finalPs.session;
                 NSMutableArray *details = [NSMutableArray array];
                 if (ses.sessionId > 0) [details addObject:[NSString stringWithFormat:@"сессия #%ld", (long)ses.sessionId]];
@@ -621,6 +782,11 @@ static const NSTimeInterval kResumePollInterval = 3;
             if (note.length) [s2 step:[NSString stringWithFormat:@"• %@", note]];
             NSString *why = [NSString stringWithFormat:@"%@\n%@", errDesc, note ?: @""];
             if (check == FHSessionCheckActive) {
+                NSString *cachedMic = [[FHClient shared] cachedMicrophoneURLForSession:session.sessionId]
+                    ?: [[FHClient shared] cachedMicrophoneURLForPc:s2.pcId];
+                if ([FHActions isValidMicrophoneURLString:cachedMic]) {
+                    s2.microphoneURL = cachedMic;
+                }
                 [s2 finishWithBooked:YES];
                 [s2 perform:[s2.flow bookingFinished:YES error:nil]];
             } else if (check == FHSessionCheckNone) {
@@ -739,12 +905,12 @@ static const NSTimeInterval kResumePollInterval = 3;
         UIAlertController *confirm = [UIAlertController alertControllerWithTitle:@"Завершить сессию?"
                                                                          message:[parts componentsJoinedByString:@" · "]
                                                                   preferredStyle:UIAlertControllerStyleAlert];
-        [confirm addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+        [confirm addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
             FHAutoPair *s2 = weakSelf; if (!s2) return;
             s2.endSessionInProgress = NO;
             [s2 render];
         }]];
-        [confirm addAction:[UIAlertAction actionWithTitle:@"Завершить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        [confirm addAction:[UIAlertAction fh_actionWithTitle:@"Завершить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
             FHAutoPair *s2 = weakSelf; if (!s2) return;
             [s2 performCloseSession:session];
         }]];
@@ -819,12 +985,12 @@ static const NSTimeInterval kResumePollInterval = 3;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self.flow.state != FHFlowStartingPairing) return;
         if (!self.host.serverCert) {
-            [self step:@"• В Moonlight отсутствует сертификат этого ПК: требуется пересопряжение"];
+            [self step:@"• Отсутствует сертификат этого ПК: требуется пересопряжение"];
             [self resumeDiscoveryIfNeeded];
-            [self perform:[self.flow pairingFailed:@"У сохранённого ПК в Moonlight отсутствует сертификат. Удалите ПК из списка Moonlight и повторите бронь."]];
+            [self perform:[self.flow pairingFailed:@"Не удалось проверить сертификат ПК. Повторите подключение через несколько секунд."]];
             return;
         }
-        [self step:@"• Moonlight: ПК уже сопряжён с этим устройством"];
+        [self step:@"• ПК уже сопряжён с этим устройством"];
         [self resumeDiscoveryIfNeeded];
         FHPlayInfo *info = self.currentPlayInfo ?: self.initialPlayInfo;
         if (info.resume && !info.requiresPin) {

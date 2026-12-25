@@ -7,6 +7,12 @@
 //
 
 #import "AppDelegate.h"
+#if !TARGET_OS_TV
+#import "FHSentryManager.h"
+#import "FHViewController.h"
+#import "FHImageCache.h"
+#import "SWRevealViewController.h"
+#endif
 
 @implementation AppDelegate
 
@@ -24,9 +30,20 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
 #if !TARGET_OS_TV
+    [FHSentryManager startIfEnabled];
     UIApplicationShortcutItem* shortcut = [launchOptions valueForKey:UIApplicationLaunchOptionsShortcutItemKey];
     if (shortcut != nil) {
         _pcUuidToLoad = (NSString*)[shortcut.userInfo objectForKey:@"UUID"];
+    }
+    if (self.window != nil && [self.window.rootViewController isKindOfClass:[SWRevealViewController class]]) {
+        UIViewController* revealVC = self.window.rootViewController;
+        FHRootContainerViewController* shell = [[FHRootContainerViewController alloc] initWithMoonlightRevealController:revealVC];
+        self.window.rootViewController = shell;
+        if (shortcut != nil && [shortcut.type hasPrefix:@"foghub."]) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                [shell handleQuickActionType:shortcut.type];
+            });
+        }
     }
 #endif
     return YES;
@@ -34,8 +51,18 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
 
 #if !TARGET_OS_TV
 - (void)application:(UIApplication *)application performActionForShortcutItem:(UIApplicationShortcutItem *)shortcutItem completionHandler:(void (^)(BOOL succeeded))completionHandler {
-    _pcUuidToLoad = (NSString*)[shortcutItem.userInfo objectForKey:@"UUID"];
-    _shortcutCompletionHandler = completionHandler;
+    if ([self.window.rootViewController isKindOfClass:[FHRootContainerViewController class]] &&
+        [shortcutItem.type hasPrefix:@"foghub."]) {
+        [(FHRootContainerViewController *)self.window.rootViewController handleQuickActionType:shortcutItem.type];
+        if (completionHandler) completionHandler(YES);
+        return;
+    }
+    if (completionHandler) completionHandler(NO);
+}
+
+- (void)applicationDidReceiveMemoryWarning:(UIApplication *)application {
+    [[FHImageCache shared] clearMemory];
+    [[FHSteamMediaResolver shared] clearMemory];
 }
 
 - (UIInterfaceOrientationMask)application:(UIApplication *)application supportedInterfaceOrientationsForWindow:(UIWindow *)window {
@@ -88,6 +115,9 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
             NSError *error = nil;
             if (![managedObjectContext save:&error]) {
                 Log(LOG_E, @"Critical database error: %@, %@", error, [error userInfo]);
+#if !TARGET_OS_TV
+                [FHSentryManager captureNonFatalError:error context:@{@"area": @"coredata_save"}];
+#endif
             }
             
 #if TARGET_OS_TV
@@ -156,6 +186,9 @@ static NSString* DB_NAME = @"Limelight_iOS.sqlite";
     if (![_persistentStoreCoordinator addPersistentStoreWithType:storeType configuration:nil URL:[self getStoreURL] options:options error:&error]) {
         // Log the error
         Log(LOG_E, @"Critical database error: %@, %@", error, [error userInfo]);
+#if !TARGET_OS_TV
+        [FHSentryManager captureNonFatalError:error context:@{@"area": @"coredata_store"}];
+#endif
         
         // Drop the database
         [self dropDatabase];

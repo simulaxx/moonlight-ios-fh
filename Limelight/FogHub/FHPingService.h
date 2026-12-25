@@ -22,6 +22,8 @@ extern NSString *const FHPingUpdatedNotification;   // В userInfo переда�
 @property (nonatomic) NSTimeInterval minInterval;
 - (nullable FHPingResult *)resultForPc:(NSInteger)pcId;
 - (BOOL)isMeasuring:(NSInteger)pcId;
+- (NSInteger)measuredCountForPcIds:(NSArray<NSNumber *> *)pcIds;
+- (BOOL)hasPendingForPcIds:(NSArray<NSNumber *> *)pcIds;
 - (void)requestPcs:(NSArray<NSNumber *> *)pcIds force:(BOOL)force;
 - (void)cancelPending;
 + (NSString *)ageText:(NSDate *)date;

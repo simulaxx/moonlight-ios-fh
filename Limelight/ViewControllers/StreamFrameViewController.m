@@ -24,8 +24,12 @@
 #import <AVKit/AVDisplayManager.h>
 #import <AVKit/UIWindow.h>
 #else
+#import "FHGamepadService.h"
 #import "FHLowBalanceWarningView.h"
 #import "FHStreamBalanceMonitor.h"
+#import "FHClient.h"
+#import "FHActions.h"
+#import "FHAutoPair.h"
 #import <Network/Network.h>
 #endif
 
@@ -44,6 +48,19 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
     // Переподключаемся только когда сеть снова доступна: при смене основного
     // интерфейса или при восстановлении после потери связи.
     return satisfied && (primaryInterface != lastPrimaryInterface || !lastSatisfied);
+}
+
+static NSString *FHLocalizedStageName(const char *rawStage) {
+    if (rawStage == NULL) return @"подключение";
+    NSString *s = [[NSString stringWithUTF8String:rawStage] lowercaseString] ?: @"";
+    if ([s containsString:@"platform"]) return @"подготовка клиента";
+    if ([s containsString:@"name resolution"]) return @"поиск адреса ПК";
+    if ([s containsString:@"rtsp"]) return @"настройка сеанса (RTSP)";
+    if ([s containsString:@"control stream"]) return @"канал управления";
+    if ([s containsString:@"video stream"]) return @"видеопоток";
+    if ([s containsString:@"audio stream"]) return @"аудиопоток";
+    if ([s containsString:@"input stream"]) return @"канал ввода";
+    return [NSString stringWithUTF8String:rawStage] ?: @"подключение";
 }
 #endif
 
@@ -213,7 +230,7 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
     
     _stageLabel = [[UILabel alloc] init];
     [_stageLabel setUserInteractionEnabled:NO];
-    [_stageLabel setText:[NSString stringWithFormat:@"Starting %@...", self.streamConfig.appName]];
+    [_stageLabel setText:[NSString stringWithFormat:@"Запуск %@…", self.streamConfig.appName]];
     [_stageLabel sizeToFit];
     _stageLabel.textAlignment = NSTextAlignmentCenter;
     _stageLabel.textColor = [UIColor whiteColor];
@@ -230,6 +247,9 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
     [_spinner startAnimating];
     _spinner.center = CGPointMake(self.view.bounds.size.width / 2, self.view.bounds.size.height / 2 - _stageLabel.frame.size.height - _spinner.frame.size.height);
     
+#if !TARGET_OS_TV
+    [[FHGamepadService shared] setStreamActive:YES];
+#endif
     _controllerSupport = [[ControllerSupport alloc] initWithConfig:self.streamConfig delegate:self];
     _inactivityTimer = nil;
     
@@ -271,9 +291,9 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
     [_tipLabel setUserInteractionEnabled:NO];
     
 #if TARGET_OS_TV
-    [_tipLabel setText:@"Tip: Tap the Play/Pause button on the Apple TV Remote to disconnect from your PC"];
+    [_tipLabel setText:@"Подсказка: нажмите Play/Pause на пульте Apple TV для отключения"];
 #else
-    [_tipLabel setText:@"Tip: Swipe from the left edge to disconnect from your PC"];
+    [_tipLabel setText:@"Подсказка: свайп от левого края откроет меню паузы"];
 #endif
     
     [_tipLabel sizeToFit];
@@ -464,6 +484,9 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
         [self setStreamLandscapeLock:NO];
 #endif
         [_controllerSupport cleanup];
+#if !TARGET_OS_TV
+        [[FHGamepadService shared] setStreamActive:NO];
+#endif
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         [_streamMan stopStream];
         if (_inactivityTimer != nil) {
@@ -625,10 +648,187 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 }
 
 - (void)edgeSwiped {
-    Log(LOG_I, @"User swiped to end stream");
-    
+    Log(LOG_I, @"User swiped to open stream menu");
+#if !TARGET_OS_TV
+    [self presentStreamPauseMenu];
+#else
     [self returnToMainFrame];
+#endif
 }
+
+#if !TARGET_OS_TV
+- (BOOL)prefersStatusBarHidden {
+    return YES;
+}
+
+- (void)toggleStatsOverlayLive {
+    if (_statsUpdateTimer != nil) {
+        [_statsUpdateTimer invalidate];
+        _statsUpdateTimer = nil;
+        [self updateOverlayText:nil];
+    } else {
+        _statsUpdateTimer = [NSTimer scheduledTimerWithTimeInterval:1.0f
+                                                             target:self
+                                                           selector:@selector(updateStatsOverlay)
+                                                           userInfo:nil
+                                                            repeats:YES];
+        [self updateStatsOverlay];
+    }
+}
+
+- (void)endActiveFogHubSessionAndExit {
+    [[FHGamepadService shared] setStreamActive:NO];
+    UIAlertController *progress = [UIAlertController alertControllerWithTitle:@"Завершение сессии"
+                                                                      message:@"Закрываю платную сессию на FogHub…"
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    void (^closeWithId)(NSInteger) = ^(NSInteger targetSessionId) {
+        [[FHClient shared] closeSession:targetSessionId completion:^(BOOL ok, NSString *message) {
+            [progress dismissViewControllerAnimated:YES completion:^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (!s) return;
+                if (!ok) {
+                    UIAlertController *fail = [UIAlertController alertControllerWithTitle:@"Не удалось завершить сессию"
+                                                                                  message:(message.length ? message : @"Проверьте раздел «Сессии» в FogHub.")
+                                                                           preferredStyle:UIAlertControllerStyleAlert];
+                    [fail addAction:[UIAlertAction fh_actionWithTitle:@"Выйти в FogHub" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                        [s returnToMainFrame];
+                        if ([FHMoonlightBridge shared].returnToFogHub) [FHMoonlightBridge shared].returnToFogHub();
+                    }]];
+                    [fail addAction:[UIAlertAction fh_actionWithTitle:@"Продолжить игру" style:UIAlertActionStyleCancel handler:^(UIAlertAction *a) {
+                        [[FHGamepadService shared] setStreamActive:YES];
+                    }]];
+                    [s presentViewController:fail animated:YES completion:nil];
+                    return;
+                }
+                [s returnToMainFrame];
+                if ([FHMoonlightBridge shared].returnToFogHub) [FHMoonlightBridge shared].returnToFogHub();
+            }];
+        }];
+    };
+    [self presentViewController:progress animated:YES completion:^{
+        __strong typeof(weakSelf) s0 = weakSelf;
+        if (!s0) return;
+        NSInteger knownSessionId = s0->_balanceMonitor ? s0->_balanceMonitor.resolvedSessionId : 0;
+        if (knownSessionId > 0) {
+            closeWithId(knownSessionId);
+            return;
+        }
+        [[FHClient shared] fetchSessionsWithStatus:@1 pcId:nil gameId:nil dateStart:nil dateEnd:nil page:1 perPage:10 expandReview:NO forceRefresh:YES completion:^(FHSessionListPage *pageResult, NSError *err) {
+            FHSession *target = nil;
+            NSString *hostAddr = [FHActions plainAddress:weakSelf.streamConfig.host];
+            for (FHSession *ses in pageResult.items) {
+                if (ses.active) {
+                    NSString *cachedAddr = [FHActions plainAddress:[[FHClient shared] bestMoonlightAddress:ses.pcId]];
+                    if (hostAddr.length > 0 && cachedAddr.length > 0 && [cachedAddr isEqualToString:hostAddr]) {
+                        target = ses;
+                        break;
+                    }
+                    if (!target) target = ses;
+                }
+            }
+            if (!target) {
+                [progress dismissViewControllerAnimated:YES completion:^{
+                    __strong typeof(weakSelf) s = weakSelf;
+                    if (!s) return;
+                    [s returnToMainFrame];
+                    if ([FHMoonlightBridge shared].returnToFogHub) [FHMoonlightBridge shared].returnToFogHub();
+                }];
+                return;
+            }
+            closeWithId(target.sessionId);
+        }];
+    }];
+}
+
+- (void)presentStreamPauseMenu {
+    if (self.presentedViewController != nil) {
+        return;
+    }
+    [[FHGamepadService shared] setStreamActive:NO];
+
+    NSMutableArray<NSString *> *statusParts = [NSMutableArray array];
+    if (_balanceMonitor != nil && _balanceMonitor.hasKnownRemaining) {
+        NSInteger mins = _balanceMonitor.currentRemainingMinutes;
+        if (mins >= 60) {
+            [statusParts addObject:[NSString stringWithFormat:@"Осталось ~%ld ч %ld мин", (long)(mins / 60), (long)(mins % 60)]];
+        } else {
+            [statusParts addObject:[NSString stringWithFormat:@"Осталось ~%ld мин", (long)mins]];
+        }
+    }
+    if ([FHClient shared].lastBalance.length > 0) {
+        [statusParts addObject:[NSString stringWithFormat:@"баланс %@ ₽", [FHClient shared].lastBalance]];
+    }
+    NSString *msg = statusParts.count > 0
+        ? [NSString stringWithFormat:@"%@\nОтключение видео не останавливает платную сессию.", [statusParts componentsJoinedByString:@" · "]]
+        : @"Отключение видео не останавливает платную сессию на FogHub.";
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Пауза стрима"
+                                                                   message:msg
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Выйти в FogHub"
+                                                 style:UIAlertActionStyleDefault
+                                               handler:^(UIAlertAction *action) {
+        [weakSelf returnToMainFrame];
+        if ([FHMoonlightBridge shared].returnToFogHub) [FHMoonlightBridge shared].returnToFogHub();
+    }]];
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Сменить игру на этом ПК"
+                                                 style:UIAlertActionStyleDefault
+                                               handler:^(UIAlertAction *action) {
+        [weakSelf returnToMainFrame];
+    }]];
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Переподключить видео"
+                                                 style:UIAlertActionStyleDefault
+                                               handler:^(UIAlertAction *action) {
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s) return;
+        [[FHGamepadService shared] setStreamActive:YES];
+        [s scheduleReconnectAttempts];
+    }]];
+
+    NSInteger resolvedSessionId = _balanceMonitor ? _balanceMonitor.resolvedSessionId : 0;
+    NSInteger resolvedPcId = _balanceMonitor ? _balanceMonitor.resolvedPcId : 0;
+    if (resolvedPcId <= 0 && self.streamConfig.host.length > 0) {
+        resolvedPcId = [[FHClient shared] pcIdForMoonlightAddress:self.streamConfig.host];
+    }
+    NSString *micURL = (resolvedSessionId > 0 ? [[FHClient shared] cachedMicrophoneURLForSession:resolvedSessionId] : nil)
+        ?: (resolvedPcId > 0 ? [[FHClient shared] cachedMicrophoneURLForPc:resolvedPcId] : nil);
+    if ([FHActions isValidMicrophoneURLString:micURL]) {
+        [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Подключить микрофон"
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(UIAlertAction *action) {
+            __strong typeof(weakSelf) s = weakSelf;
+            [[FHGamepadService shared] setStreamActive:YES];
+            if (s) [FHActions openMicrophoneURLString:micURL from:s];
+        }]];
+    }
+
+    NSString *statsTitle = (_statsUpdateTimer != nil) ? @"Скрыть статистику" : @"Показать статистику";
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:statsTitle
+                                                 style:UIAlertActionStyleDefault
+                                               handler:^(UIAlertAction *action) {
+        [[FHGamepadService shared] setStreamActive:YES];
+        [weakSelf toggleStatsOverlayLive];
+    }]];
+    if ([FHClient shared].hasStoredAuth) {
+        [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Завершить платную сессию"
+                                                     style:UIAlertActionStyleDestructive
+                                                   handler:^(UIAlertAction *action) {
+            [weakSelf endActiveFogHubSessionAndExit];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Продолжить игру"
+                                                 style:UIAlertActionStyleCancel
+                                               handler:^(UIAlertAction *action) {
+        [[FHGamepadService shared] setStreamActive:YES];
+    }]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), 24.0, 1.0, 1.0);
+    sheet.popoverPresentationController.permittedArrowDirections = UIPopoverArrowDirectionUp;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+#endif
 
 #if !TARGET_OS_TV
 - (NSInteger)primaryInterfaceTypeForPath:(nw_path_t)path {
@@ -784,10 +984,9 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
     [self cancelPathMonitoringAndReconnect];
     [UIApplication sharedApplication].idleTimerDisabled = NO;
     __weak typeof(self) weakSelf = self;
-    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
-                                                                  message:@"Не удалось переподключиться после смены сети"
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Ошибка подключения"
+                                                                  message:@"Не удалось переподключиться после смены сети."
                                                            preferredStyle:UIAlertControllerStyleAlert];
-    [Utils addHelpOptionToDialog:alert];
     [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
         __strong typeof(weakSelf) s = weakSelf;
         [s returnToMainFrame];
@@ -850,8 +1049,8 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
         NSString* message;
         
         if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
-            title = @"Connection Error";
-            message = @"Your device's network connection is blocking Moonlight. Streaming may not work while connected to this network.";
+            title = @"Ошибка подключения";
+            message = @"Текущая сеть блокирует порты для стрима. Попробуйте Wi-Fi или другую сеть.";
         }
         else {
             switch (errorCode) {
@@ -860,45 +1059,43 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
                     return;
                     
                 case ML_ERROR_NO_VIDEO_TRAFFIC:
-                    title = @"Connection Error";
-                    message = @"No video received from host.";
+                    title = @"Ошибка подключения";
+                    message = @"Видеопоток от ПК не поступил.";
                     if (portFlags != 0) {
                         char failingPorts[256];
                         LiStringifyPortFlags(portFlags, "\n", failingPorts, sizeof(failingPorts));
-                        message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nCheck your firewall and port forwarding rules for port(s):\n%s", failingPorts]];
+                        message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nПроверьте сеть и порты:\n%s", failingPorts]];
                     }
                     break;
                     
                 case ML_ERROR_NO_VIDEO_FRAME:
-                    title = @"Connection Error";
-                    message = @"Your network connection isn't performing well. Reduce your video bitrate setting or try a faster connection.";
+                    title = @"Ошибка подключения";
+                    message = @"Сеть не справляется с потоком. Снизьте битрейт в настройках стрима или смените подключение.";
                     break;
                     
                 case ML_ERROR_UNEXPECTED_EARLY_TERMINATION:
                 case ML_ERROR_PROTECTED_CONTENT:
-                    title = @"Connection Error";
-                    message = @"Something went wrong on your host PC when starting the stream.\n\nMake sure you don't have any DRM-protected content open on your host PC. You can also try restarting your host PC.\n\nIf the issue persists, try reinstalling your GPU drivers and GeForce Experience.";
+                    title = @"Ошибка подключения";
+                    message = @"Удалённый ПК прервал запуск стрима. Попробуйте подключиться ещё раз или выберите другой ПК.";
                     break;
                     
                 case ML_ERROR_FRAME_CONVERSION:
-                    title = @"Connection Error";
-                    message = @"The host PC reported a fatal video encoding error.\n\nTry disabling HDR mode, changing the streaming resolution, or changing your host PC's display resolution.";
+                    title = @"Ошибка видеопотока";
+                    message = @"ПК сообщил об ошибке кодирования видео. Попробуйте отключить HDR или изменить разрешение в настройках стрима.";
                     break;
                     
                 default:
                 {
                     NSString* errorString;
                     if (abs(errorCode) > 1000) {
-                        // We'll assume large errors are hex values
                         errorString = [NSString stringWithFormat:@"%08X", (uint32_t)errorCode];
                     }
                     else {
-                        // Smaller values will just be printed as decimal (probably errno.h values)
                         errorString = [NSString stringWithFormat:@"%d", errorCode];
                     }
                     
-                    title = @"Connection Terminated";
-                    message = [NSString stringWithFormat: @"The connection was terminated\n\nError code: %@", errorString];
+                    title = @"Соединение разорвано";
+                    message = [NSString stringWithFormat: @"Поток остановлен.\n\nКод ошибки: %@", errorString];
                     break;
                 }
             }
@@ -907,7 +1104,6 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
         UIAlertController* conTermAlert = [UIAlertController alertControllerWithTitle:title
                                                                               message:message
                                                                        preferredStyle:UIAlertControllerStyleAlert];
-        [Utils addHelpOptionToDialog:conTermAlert];
         [conTermAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
             [self returnToMainFrame];
         }]];
@@ -920,9 +1116,14 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 - (void) stageStarting:(const char*)stageName {
     Log(LOG_I, @"Starting %s", stageName);
     dispatch_async(dispatch_get_main_queue(), ^{
+#if !TARGET_OS_TV
+        NSString *ruStage = FHLocalizedStageName(stageName);
+        NSString *text = [NSString stringWithFormat:@"Подключение: %@…", ruStage];
+#else
         NSString* lowerCase = [NSString stringWithFormat:@"%s in progress...", stageName];
-        NSString* titleCase = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
-        [self->_stageLabel setText:titleCase];
+        NSString* text = [[[lowerCase substringToIndex:1] uppercaseString] stringByAppendingString:[lowerCase substringFromIndex:1]];
+#endif
+        [self->_stageLabel setText:text];
         [self->_stageLabel sizeToFit];
         self->_stageLabel.center = CGPointMake(self.view.frame.size.width / 2, self->_stageLabel.center.y);
     });
@@ -949,20 +1150,23 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         
-        NSString* message = [NSString stringWithFormat:@"%s failed with error %d", stageName, errorCode];
+#if !TARGET_OS_TV
+        NSString* message = [NSString stringWithFormat:@"Этап «%@» завершился ошибкой %d", FHLocalizedStageName(stageName), errorCode];
+#else
+        NSString* message = [NSString stringWithFormat:@"Этап %s завершился ошибкой %d", stageName, errorCode];
+#endif
         if (portTestFlags != 0) {
             char failingPorts[256];
             LiStringifyPortFlags(portTestFlags, "\n", failingPorts, sizeof(failingPorts));
-            message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nCheck your firewall and port forwarding rules for port(s):\n%s", failingPorts]];
+            message = [message stringByAppendingString:[NSString stringWithFormat:@"\n\nПроверьте сеть и порты:\n%s", failingPorts]];
         }
         if (portTestResults != ML_TEST_RESULT_INCONCLUSIVE && portTestResults != 0) {
-            message = [message stringByAppendingString:@"\n\nYour device's network connection is blocking Moonlight. Streaming may not work while connected to this network."];
+            message = [message stringByAppendingString:@"\n\nТекущая сеть блокирует подключение к игровому ПК."];
         }
         
-        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
+        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Не удалось подключиться"
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [Utils addHelpOptionToDialog:alert];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
             [self returnToMainFrame];
         }]];
@@ -988,10 +1192,9 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
         // Allow the display to go to sleep now
         [UIApplication sharedApplication].idleTimerDisabled = NO;
         
-        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Connection Error"
+        UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Ошибка запуска"
                                                                        message:message
                                                                 preferredStyle:UIAlertControllerStyleAlert];
-        [Utils addHelpOptionToDialog:alert];
         [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
             [self returnToMainFrame];
         }]];
@@ -1039,10 +1242,10 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
                 
             case CONN_STATUS_POOR:
                 if (self->_streamConfig.bitRate > 5000) {
-                    [self updateOverlayText:@"Slow connection to PC\nReduce your bitrate"];
+                    [self updateOverlayText:@"Медленное соединение с ПК\nСнизьте битрейт в настройках"];
                 }
                 else {
-                    [self updateOverlayText:@"Poor connection to PC"];
+                    [self updateOverlayText:@"Плохое соединение с ПК"];
                 }
                 break;
         }
@@ -1116,8 +1319,11 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 
 - (void) streamExitRequested {
     Log(LOG_I, @"Gamepad combo requested stream exit");
-    
+#if !TARGET_OS_TV
+    [self presentStreamPauseMenu];
+#else
     [self returnToMainFrame];
+#endif
 }
 
 - (void)userInteractionBegan {
@@ -1188,6 +1394,7 @@ static BOOL FHShouldReconnectForPathChange(BOOL satisfied, NSInteger primaryInte
 
 - (void)dealloc {
 #if !TARGET_OS_TV
+    [[FHGamepadService shared] setStreamActive:NO];
     [self cancelPathMonitoringAndReconnect];
     [_balanceMonitor stop];
     _balanceMonitor = nil;

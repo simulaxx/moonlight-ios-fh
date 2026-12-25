@@ -23,7 +23,7 @@ static BOOL IsSensitiveJSONKey(NSString *key) {
     if ([@[@"authorization", @"token", @"access_token", @"api_token", @"two_factor_token", @"refresh_token",
            @"password", @"new_password", @"current_password", @"code", @"login", @"username", @"email",
            @"_csrf", @"csrf", @"csrf_token", @"pin", @"bearer",
-           @"url_moonlight", @"moonlight_url"] containsObject:lk]) {
+           @"url_moonlight", @"moonlight_url", @"url_microphone"] containsObject:lk]) {
         return YES;
     }
     return [lk containsString:@"password"] || [lk containsString:@"token"] || [lk containsString:@"secret"]
@@ -196,13 +196,13 @@ static id RedactJSONObject(id obj) {
     s = Replace(s, @"(Authorization\\s*:\\s*)[^\\s\"'\\n,;]+", @"$1***");
     s = Replace(s, @"\\b(Bearer\\s+)[A-Za-z0-9._\\-+=:/]+", @"$1***");
     s = Replace(s, @"(\"[^\"]*(?:authorization|token|password|secret|email|api_key)[^\"]*\"\\s*:\\s*)\"(?:[^\"\\\\]|\\\\.)*\"", @"$1\"***\"");
-    s = Replace(s, @"(\"(?:code|pin|login|username|user_login|pin_code|2fa_code|url_moonlight|moonlight_url)\"\\s*:\\s*)\"(?:[^\"\\\\]|\\\\.)*\"", @"$1\"***\"");
+    s = Replace(s, @"(\"(?:code|pin|login|username|user_login|pin_code|2fa_code|url_moonlight|moonlight_url|url_microphone)\"\\s*:\\s*)\"(?:[^\"\\\\]|\\\\.)*\"", @"$1\"***\"");
     s = Replace(s, @"(\"(?:code|pin|two_factor_token|token|password)\"\\s*:\\s*)\\d+", @"$1\"***\"");
     s = Replace(s, @"([?&](?:token|access_token|refresh_token|two_factor_token|secret|password|code|pin|login|username|email)=)[^&\\s\"']+", @"$1***");
     s = Replace(s, @"(name=\"_csrf\"\\s+value=\")[^\"]*", @"$1***");
     s = Replace(s, @"(<meta name=\"csrf-token\" content=\")[^\"]*", @"$1***");
     s = Replace(s, @"(name=\"moonlight_url\"[^>]*value=\")[^\"]*", @"$1***");
-    s = Replace(s, @"(foghub://)[^\\s\"'<>&]+", @"$1***");
+    s = Replace(s, @"((?:foghub|fogmic)://)[^\\s\"'<>&]+", @"$1***");
     s = Replace(s, @"(['\"]?X-CSRF-Token['\"]?\\s*[:=]\\s*['\"]?)[^'\",}\\s]+", @"$1***");
     s = Replace(s, @"\\b(_csrf|_identity|PHPSESSID|csrf-token)=([^&;\\s,\"]+)", @"$1=***");
     s = Replace(s, @"(LoginForm\\[(?:username|password)\\]=)[^&\\s]*", @"$1***");

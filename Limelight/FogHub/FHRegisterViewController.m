@@ -8,6 +8,8 @@
 #import "FHProfileViewController.h"
 #import "FHClient.h"
 #import "FHActions.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
 
 typedef NS_ENUM(NSInteger, FHRegSection) {
     FHRegSectionCredentials = 0,
@@ -43,17 +45,37 @@ typedef NS_ENUM(NSInteger, FHRegSection) {
     tf.secureTextEntry = secure;
     tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
     tf.autocorrectionType = UITextAutocorrectionTypeNo;
-    tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    tf.clearButtonMode = secure ? UITextFieldViewModeNever : UITextFieldViewModeWhileEditing;
     tf.delegate = self;
     tf.translatesAutoresizingMaskIntoConstraints = NO;
+    if (secure) {
+        UIButton *eye = [UIButton buttonWithType:UIButtonTypeSystem];
+        [eye setImage:[UIImage systemImageNamed:@"eye"] forState:UIControlStateNormal];
+        eye.tintColor = [UIColor secondaryLabelColor];
+        eye.accessibilityLabel = @"Показать пароль";
+        eye.frame = CGRectMake(0, 0, 36, 36);
+        [eye addTarget:self action:@selector(toggleSecureField:) forControlEvents:UIControlEventTouchUpInside];
+        tf.rightView = eye;
+        tf.rightViewMode = UITextFieldViewModeAlways;
+    }
     return tf;
+}
+
+- (void)toggleSecureField:(UIButton *)sender {
+    UITextField *tf = (sender == self.passwordField.rightView) ? self.passwordField : self.confirmField;
+    BOOL nextSecure = !tf.secureTextEntry;
+    tf.secureTextEntry = nextSecure;
+    [sender setImage:[UIImage systemImageNamed:(nextSecure ? @"eye" : @"eye.slash")] forState:UIControlStateNormal];
+    sender.accessibilityLabel = nextSecure ? @"Показать пароль" : @"Скрыть пароль";
 }
 
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Регистрация";
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-                                                                                         target:self action:@selector(close)];
+    self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemCancel
+                                                                              gamepadAction:FHGamepadActionBack
+                                                                                     target:self
+                                                                                   selector:@selector(close)];
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
 
     self.loginField = [self fieldWithPlaceholder:@"Логин" secure:NO];
@@ -73,7 +95,10 @@ typedef NS_ENUM(NSInteger, FHRegSection) {
     if (textField == self.loginField) [self.passwordField becomeFirstResponder];
     else if (textField == self.passwordField) [self.confirmField becomeFirstResponder];
     else if (textField == self.confirmField) [self.referralField becomeFirstResponder];
-    else [textField resignFirstResponder];
+    else {
+        [textField resignFirstResponder];
+        if (self.alignAgreed) [self submit];
+    }
     return YES;
 }
 
@@ -186,10 +211,10 @@ typedef NS_ENUM(NSInteger, FHRegSection) {
             NSURL *u = [NSURL URLWithString:[FHBaseURL stringByAppendingString:path]];
             if (u) [[UIApplication sharedApplication] openURL:u options:@{} completionHandler:nil];
         };
-        [a addAction:[UIAlertAction actionWithTitle:@"Пользовательское соглашение" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { openPath(@"/docs/doc1.docx"); }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"Оферта" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { openPath(@"/docs/oferta.docx"); }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"Политика обработки ПДн" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { openPath(@"/docs/pdn.docx"); }]];
-        [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+        [a addAction:[UIAlertAction fh_actionWithTitle:@"Пользовательское соглашение" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { openPath(@"/docs/doc1.docx"); }]];
+        [a addAction:[UIAlertAction fh_actionWithTitle:@"Оферта" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { openPath(@"/docs/oferta.docx"); }]];
+        [a addAction:[UIAlertAction fh_actionWithTitle:@"Политика обработки ПДн" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { openPath(@"/docs/pdn.docx"); }]];
+        [a addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
         UITableViewCell *cell = [tableView cellForRowAtIndexPath:ip];
         a.popoverPresentationController.sourceView = cell ?: self.view;
         a.popoverPresentationController.sourceRect = cell ? cell.bounds : CGRectZero;
@@ -223,12 +248,14 @@ typedef NS_ENUM(NSInteger, FHRegSection) {
         s.submitting = NO;
         [s.tableView reloadData];
         if (res.outcome == FHLoginOutcomeSuccess) {
+            [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
             void (^cb)(FHUser *) = s.onRegistered;
             [s dismissViewControllerAnimated:YES completion:^{
                 if (cb) cb(res.user);
             }];
             return;
         }
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeError];
         [FHActions showError:res.error.localizedDescription ?: @"Регистрация не удалась" from:s];
     }];
 }

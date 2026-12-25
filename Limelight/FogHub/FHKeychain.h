@@ -22,6 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (void)clear;
 + (BOOL)hasAnyAuth;
+
+/// Возвращает стабильный идентификатор устройства (до 100 символов) для /gamer/pc/play.
++ (NSString *)loadOrCreateDeviceId;
 @end
 
 NS_ASSUME_NONNULL_END

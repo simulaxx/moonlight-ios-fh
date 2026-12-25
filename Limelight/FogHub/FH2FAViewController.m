@@ -6,10 +6,12 @@
 
 #import "FH2FAViewController.h"
 #import "FHClient.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
 
 static const NSInteger kMaxAttempts = 5;
 
-@interface FH2FAViewController () <UITextFieldDelegate, UIAdaptivePresentationControllerDelegate>
+@interface FH2FAViewController () <UITextFieldDelegate, UIAdaptivePresentationControllerDelegate, FHGamepadNavigable>
 @property (nonatomic, copy) NSString *twoFactorToken;
 @property (nonatomic) NSInteger expiresIn;
 @property (nonatomic, copy) NSString *infoMessage;
@@ -25,8 +27,12 @@ static const NSInteger kMaxAttempts = 5;
 @property (nonatomic, strong) UITextField *codeField;
 @property (nonatomic, strong) UILabel *errorLabel;
 @property (nonatomic, strong) UIButton *submitButton;
+@property (nonatomic, strong) UIButton *pasteButton;
+@property (nonatomic, strong) UIButton *telegramButton;
 @property (nonatomic, strong) UIButton *restartButton;
 @property (nonatomic, strong) UIActivityIndicatorView *spinner;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, weak, nullable) UIControl *gamepadFocusedControl;
 @property (nonatomic, strong) NSTimer *countdownTimer;
 @end
 
@@ -52,8 +58,10 @@ static const NSInteger kMaxAttempts = 5;
     [super viewDidLoad];
     self.title = @"Подтверждение 2FA";
     self.view.backgroundColor = [UIColor systemBackgroundColor];
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-                                                                                         target:self action:@selector(cancelTapped)];
+    self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemCancel
+                                                                              gamepadAction:FHGamepadActionBack
+                                                                                     target:self
+                                                                                   selector:@selector(cancelTapped)];
 
     self.deadline = [NSDate dateWithTimeIntervalSinceNow:(NSTimeInterval)self.expiresIn];
 
@@ -103,6 +111,30 @@ static const NSInteger kMaxAttempts = 5;
     submitCfg.buttonSize = UIButtonConfigurationSizeLarge;
     self.submitButton = [UIButton buttonWithConfiguration:submitCfg primaryAction:nil];
     [self.submitButton addTarget:self action:@selector(submitTapped) forControlEvents:UIControlEventTouchUpInside];
+    [FHGamepadGlyphView attachGlyph:FHGamepadActionConfirm toButton:self.submitButton];
+
+    UIButtonConfiguration *pasteCfg = [UIButtonConfiguration tintedButtonConfiguration];
+    pasteCfg.title = @"Вставить код";
+    pasteCfg.image = [UIImage systemImageNamed:@"doc.on.clipboard"];
+    pasteCfg.imagePadding = 6.0;
+    pasteCfg.buttonSize = UIButtonConfigurationSizeMedium;
+    self.pasteButton = [UIButton buttonWithConfiguration:pasteCfg primaryAction:nil];
+    [self.pasteButton addTarget:self action:@selector(pasteCodeTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButtonConfiguration *tgCfg = [UIButtonConfiguration grayButtonConfiguration];
+    tgCfg.title = @"Telegram";
+    tgCfg.image = [UIImage systemImageNamed:@"paperplane.fill"];
+    tgCfg.imagePadding = 6.0;
+    tgCfg.buttonSize = UIButtonConfigurationSizeMedium;
+    self.telegramButton = [UIButton buttonWithConfiguration:tgCfg primaryAction:nil];
+    [self.telegramButton addTarget:self action:@selector(openTelegramTapped) forControlEvents:UIControlEventTouchUpInside];
+    NSURL *tgURL = [NSURL URLWithString:@"tg://"];
+    self.telegramButton.hidden = !(tgURL && [[UIApplication sharedApplication] canOpenURL:tgURL]);
+
+    UIStackView *helperRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.pasteButton, self.telegramButton]];
+    helperRow.axis = UILayoutConstraintAxisHorizontal;
+    helperRow.spacing = 10.0;
+    helperRow.distribution = UIStackViewDistributionFillEqually;
 
     UIButtonConfiguration *restartCfg = [UIButtonConfiguration grayButtonConfiguration];
     restartCfg.title = @"Войти заново";
@@ -115,6 +147,7 @@ static const NSInteger kMaxAttempts = 5;
         self.messageLabel,
         self.metaLabel,
         self.codeField,
+        helperRow,
         self.errorLabel,
         self.spinner,
         self.submitButton,
@@ -127,6 +160,7 @@ static const NSInteger kMaxAttempts = 5;
     UIScrollView *scroll = [UIScrollView new];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.scrollView = scroll;
     [self.view addSubview:scroll];
     [scroll addSubview:stack];
 
@@ -204,12 +238,57 @@ static const NSInteger kMaxAttempts = 5;
 
     NSString *trimmed = [self trimmedCode];
     self.codeField.enabled = !self.submitting && !self.lockedOut;
+    self.pasteButton.enabled = !self.submitting && !self.lockedOut;
     self.submitButton.enabled = !self.submitting && !self.lockedOut && trimmed.length > 0;
     self.restartButton.enabled = !self.submitting;
     self.modalInPresentation = self.submitting;
     self.navigationController.modalInPresentation = self.submitting;
     if (self.submitting) [self.spinner startAnimating];
     else [self.spinner stopAnimating];
+    [self syncGamepadFocusHighlight];
+}
+
+- (NSArray<UIControl *> *)focusableControls {
+    NSMutableArray<UIControl *> *controls = [NSMutableArray array];
+    for (UIControl *c in @[self.codeField, self.submitButton, self.restartButton]) {
+        if (c && !c.hidden && c.enabled) {
+            [controls addObject:c];
+        }
+    }
+    return controls;
+}
+
+- (void)applyGamepadFocusToControl:(nullable UIControl *)control {
+    if (self.gamepadFocusedControl && self.gamepadFocusedControl != control) {
+        [FHGamepadService applyFocusHighlight:NO toView:self.gamepadFocusedControl cornerRadius:0.0];
+    }
+    self.gamepadFocusedControl = control;
+    if (control != nil && [FHGamepadService shared].isConnected) {
+        CGFloat radius = (control == self.codeField) ? 6.0 : 10.0;
+        [FHGamepadService applyFocusHighlight:YES toView:control cornerRadius:radius];
+        if (self.scrollView) {
+            CGRect rect = [self.scrollView convertRect:control.bounds fromView:control];
+            [self.scrollView scrollRectToVisible:CGRectInset(rect, 0, -12) animated:YES];
+        }
+    }
+}
+
+- (void)syncGamepadFocusHighlight {
+    if (![FHGamepadService shared].isConnected) {
+        if (self.gamepadFocusedControl) {
+            [FHGamepadService applyFocusHighlight:NO toView:self.gamepadFocusedControl cornerRadius:0.0];
+        }
+        return;
+    }
+    if (self.gamepadFocusedControl != nil) {
+        NSArray<UIControl *> *controls = [self focusableControls];
+        if ([controls containsObject:self.gamepadFocusedControl]) {
+            CGFloat radius = (self.gamepadFocusedControl == self.codeField) ? 6.0 : 10.0;
+            [FHGamepadService applyFocusHighlight:YES toView:self.gamepadFocusedControl cornerRadius:radius];
+        } else {
+            [self applyGamepadFocusToControl:controls.firstObject];
+        }
+    }
 }
 
 - (NSString *)trimmedCode {
@@ -218,6 +297,23 @@ static const NSInteger kMaxAttempts = 5;
 
 - (void)codeChanged {
     [self updateStateUI];
+}
+
+- (void)pasteCodeTapped {
+    NSString *raw = [UIPasteboard generalPasteboard].string;
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    if (trimmed.length == 0) {
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeWarning];
+        return;
+    }
+    self.codeField.text = trimmed;
+    [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+    [self updateStateUI];
+}
+
+- (void)openTelegramTapped {
+    NSURL *tgURL = [NSURL URLWithString:@"tg://"];
+    if (tgURL) [[UIApplication sharedApplication] openURL:tgURL options:@{} completionHandler:nil];
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
@@ -267,6 +363,7 @@ static const NSInteger kMaxAttempts = 5;
         if (!s) return;
         s.submitting = NO;
         if (res.outcome == FHLoginOutcomeSuccess) {
+            [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
             s.finished = YES;
             [s.countdownTimer invalidate];
             s.countdownTimer = nil;
@@ -299,9 +396,73 @@ static const NSInteger kMaxAttempts = 5;
         }
         s.errorLabel.hidden = NO;
         s.codeField.text = @"";
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeError];
         [s updateStateUI];
         if (!s.lockedOut) [s.codeField becomeFirstResponder];
     }];
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadDirection:(FHGamepadDirection)direction {
+    if (direction != FHGamepadDirectionUp && direction != FHGamepadDirectionDown) {
+        return NO;
+    }
+    NSArray<UIControl *> *controls = [self focusableControls];
+    if (controls.count == 0) return YES;
+
+    NSUInteger idx = (self.gamepadFocusedControl != nil) ? [controls indexOfObject:self.gamepadFocusedControl] : NSNotFound;
+    NSUInteger nextIdx = 0;
+    if (idx == NSNotFound) {
+        nextIdx = 0;
+    } else if (direction == FHGamepadDirectionDown) {
+        nextIdx = MIN(controls.count - 1, idx + 1);
+    } else {
+        nextIdx = (idx > 0) ? (idx - 1) : 0;
+    }
+    [self applyGamepadFocusToControl:controls[nextIdx]];
+    return YES;
+}
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionConfirm) {
+        UIControl *target = self.gamepadFocusedControl;
+        if (target == nil || !target.enabled || target.hidden) {
+            target = [self focusableControls].firstObject;
+        }
+        if (target == self.codeField) {
+            if (self.codeField.isFirstResponder && self.submitButton.enabled) {
+                [self submitTapped];
+            } else {
+                [self.codeField becomeFirstResponder];
+            }
+            return YES;
+        }
+        if (target == self.submitButton) {
+            [self submitTapped];
+            return YES;
+        }
+        if (target == self.restartButton) {
+            [self restartTapped];
+            return YES;
+        }
+        return NO;
+    }
+    if (action == FHGamepadActionBack) {
+        if (self.codeField.isFirstResponder) {
+            [self.codeField resignFirstResponder];
+            return YES;
+        }
+        if (!self.submitting) {
+            [self cancelTapped];
+        }
+        return YES;
+    }
+    return NO;
+}
+
+- (void)fh_gamepadStateDidChange {
+    [self syncGamepadFocusHighlight];
 }
 
 @end

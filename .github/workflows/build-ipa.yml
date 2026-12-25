@@ -33,6 +33,33 @@ jobs:
       - name: Stamp commit into Info.plist (shown in the app's «Журнал»)
         run: /usr/libexec/PlistBuddy -c "Add :FHGitCommit string $(git rev-parse --short HEAD)" Limelight/Limelight-Info.plist
 
+      - name: Configure Sentry for public release builds
+        if: ${{ github.repository == 'simulaxx/moonlight-ios-fh' }}
+        env:
+          SENTRY_DSN_SECRET: ${{ secrets.SENTRY_DSN }}
+        run: |
+          set -eu
+          DSN="${SENTRY_DSN_SECRET:-https://52a2edf1d3e850e752b171cad2296dd8@vseok.su/1009}"
+          /usr/libexec/PlistBuddy -c "Set :FHSentryEnabled true" Limelight/Limelight-Info.plist 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :FHSentryEnabled bool true" Limelight/Limelight-Info.plist
+          /usr/libexec/PlistBuddy -c "Set :FHSentryDSN $DSN" Limelight/Limelight-Info.plist 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :FHSentryDSN string $DSN" Limelight/Limelight-Info.plist
+
+      - name: Verify Sentry build gate
+        run: |
+          set -eu
+          ENABLED=$(/usr/libexec/PlistBuddy -c "Print :FHSentryEnabled" Limelight/Limelight-Info.plist 2>/dev/null || echo "false")
+          DSN_VALUE=$(/usr/libexec/PlistBuddy -c "Print :FHSentryDSN" Limelight/Limelight-Info.plist 2>/dev/null || echo "")
+          if [ -n "$DSN_VALUE" ]; then HAS_DSN="yes"; else HAS_DSN="no"; fi
+          echo "Repository: ${{ github.repository }} | FHSentryEnabled=$ENABLED | FHSentryDSN_present=$HAS_DSN"
+          if [ "${{ github.repository }}" = "simulaxx/moonlight-ios-fh" ]; then
+            test "$ENABLED" = "true"
+            test -n "$DSN_VALUE"
+          else
+            test "$ENABLED" = "false"
+            test -z "$DSN_VALUE"
+          fi
+
       - name: Archive (Release, iphoneos, signing disabled)
         run: |
           set -o pipefail

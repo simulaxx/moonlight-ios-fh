@@ -120,6 +120,7 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     u.userId = FHInt(dict, @"id");
     u.login = FHStr(dict, @"login") ?: @"";
     u.balanceKopecks = FHInt64(dict, @"balance");
+    u.points = FHInt(dict, @"points");
     u.region = FHNumberInt(dict, @"region");
     u.regionName = FHStr(dict, @"region_name");
     u.referral = FHStr(dict, @"referral");
@@ -148,6 +149,36 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     n.notifySession = FHBool(dict, @"notify_session");
     n.notifyPcOffline = FHBool(dict, @"notify_pc_offline");
     return n;
+}
+
+@end
+
+@implementation FHUserMessage
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        _type = @"";
+        _message = @"";
+    }
+    return self;
+}
+
+- (NSString *)localizedTypeTitle {
+    NSString *t = [self.type lowercaseString];
+    if ([t isEqualToString:@"balance"]) return @"Баланс";
+    if ([t isEqualToString:@"saves"]) return @"Сохранения";
+    if ([t isEqualToString:@"booking"]) return @"Бронирование";
+    return @"Сообщение";
+}
+
++ (instancetype)fromDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:[NSDictionary class]]) return nil;
+    NSString *msg = [FHStr(dict, @"message") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (msg.length == 0) return nil;
+    FHUserMessage *m = [FHUserMessage new];
+    m.type = [FHStr(dict, @"type") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    m.message = msg;
+    return m;
 }
 
 @end
@@ -207,6 +238,24 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     return self.logoURL.length ? self.logoURL : nil;
 }
 
+- (nullable NSString *)voiceSummary {
+    if (self.rusVoice && self.originalVoice) return @"Русская и оригинальная";
+    if (self.rusVoice) return @"Русская";
+    if (self.originalVoice) return @"Оригинальная";
+    return nil;
+}
+
+- (nullable NSString *)pcGameMetadataSummary {
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    if (self.launcherType.length > 0) [parts addObject:self.launcherType];
+    if (self.tag.length > 0) [parts addObject:self.tag];
+    if (self.fhSave) [parts addObject:@"Облако FH"];
+    if (self.rusVoice && self.originalVoice) [parts addObject:@"Озвучка: RU/ориг."];
+    else if (self.rusVoice) [parts addObject:@"Озвучка: RU"];
+    else if (self.originalVoice) [parts addObject:@"Озвучка: ориг."];
+    return parts.count > 0 ? [parts componentsJoinedByString:@" · "] : nil;
+}
+
 + (instancetype)fromDictionary:(NSDictionary *)dict {
     if (![dict isKindOfClass:[NSDictionary class]]) return nil;
     FHGame *g = [FHGame new];
@@ -233,6 +282,12 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     NSNumber *pcCount = FHNumberInt(dict, @"pc_count");
     if (pcCount) g.pcCount = pcCount.integerValue;
     g.favoriteCount = FHInt(dict, @"favorite_count");
+    g.isFavorite = FHBool(dict, @"is_favorite");
+    g.fhSave = FHBool(dict, @"fh_save");
+    g.rusVoice = FHBool(dict, @"rus_voice");
+    g.originalVoice = FHBool(dict, @"original_voice");
+    NSString *rawTag = [FHStr(dict, @"tag") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    g.tag = rawTag.length > 0 ? rawTag : nil;
 
     id rawTags = FHNonNull(dict, @"tags");
     if ([rawTags isKindOfClass:[NSArray class]]) {
@@ -381,8 +436,15 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     pc.streamingMicrophone = FHBool(dict, @"streaming_microphone");
     pc.dlss5 = FHBool(dict, @"dlss5");
     pc.freeInstall = FHBool(dict, @"free_install");
+    if (FHNonNull(dict, @"allow_bonus") != nil) {
+        pc.hasAllowBonus = YES;
+        pc.allowBonus = FHBool(dict, @"allow_bonus");
+    }
+    pc.bonusMinutes = FHInt(dict, @"bonus_minutes");
     pc.favoriteCount = FHInt(dict, @"favorite_count");
     pc.gameCount = FHInt(dict, @"game_count");
+    NSString *lt = FHStr(dict, @"launcher_type");
+    pc.launcherType = lt.length > 0 ? lt : nil;
     pc.cpu = FHStr(dict, @"cpu");
     pc.gpu = FHStr(dict, @"gpu");
     pc.merchant = FHStr(dict, @"merchant");
@@ -410,6 +472,13 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     NSDictionary *pcDict = FHNonNull(dict, @"pc");
     if ([pcDict isKindOfClass:[NSDictionary class]] && FHNonNull(pcDict, @"booking") != nil) {
         self.booking = [FHPcBookingInfo fromDictionary:pcDict[@"booking"]];
+    }
+    if ([pcDict isKindOfClass:[NSDictionary class]] && FHNonNull(pcDict, @"allow_bonus") != nil) {
+        self.hasAllowBonus = YES;
+        self.allowBonus = FHBool(pcDict, @"allow_bonus");
+    }
+    if ([pcDict isKindOfClass:[NSDictionary class]] && FHNonNull(pcDict, @"bonus_minutes") != nil) {
+        self.bonusMinutes = FHInt(pcDict, @"bonus_minutes");
     }
     if (FHNonNull(dict, @"can_book") != nil) self.canBook = FHBool(dict, @"can_book");
     else if (self.booking) self.canBook = self.booking.canBook;
@@ -524,9 +593,38 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     info.resume = FHBool(dict, @"resume");
     info.requiresPin = FHBool(dict, @"requires_pin");
     info.priceKopecks = FHInt64(dict, @"price");
+    info.priceInsecureKopecks = FHNumberInt64(dict, @"price_insecure");
     info.balanceKopecks = FHInt64(dict, @"balance");
     info.bonusMinutes = FHInt(dict, @"bonus_minutes");
     info.useBonus = FHBool(dict, @"use_bonus");
+    if (FHNonNull(dict, @"can_use_bonus") != nil) {
+        info.hasCanUseBonus = YES;
+        info.canUseBonus = FHBool(dict, @"can_use_bonus");
+    } else {
+        info.canUseBonus = (info.bonusMinutes > 0);
+    }
+    id bonusOpts = FHNonNull(dict, @"bonus_options");
+    NSString *keepLabel = nil;
+    NSString *useLabel = nil;
+    if ([bonusOpts isKindOfClass:[NSArray class]]) {
+        NSArray *arr = (NSArray *)bonusOpts;
+        if (arr.count > 0 && [arr[0] isKindOfClass:[NSString class]]) {
+            keepLabel = arr[0];
+        }
+        if (arr.count > 1 && [arr[1] isKindOfClass:[NSString class]]) {
+            useLabel = arr[1];
+        }
+    } else if ([bonusOpts isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *optDict = (NSDictionary *)bonusOpts;
+        id rawKeep = optDict[@"0"] ?: optDict[@0];
+        id rawUse = optDict[@"1"] ?: optDict[@1];
+        if ([rawKeep isKindOfClass:[NSString class]]) keepLabel = rawKeep;
+        if ([rawUse isKindOfClass:[NSString class]]) useLabel = rawUse;
+    }
+    keepLabel = [keepLabel stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    useLabel = [useLabel stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    info.bonusKeepLabel = keepLabel.length > 0 ? keepLabel : nil;
+    info.bonusUseLabel = useLabel.length > 0 ? useLabel : nil;
     info.allowInsecure = FHBool(dict, @"allow_insecure");
     info.insecure = FHBool(dict, @"insecure");
     NSString *um = [FHStr(dict, @"url_moonlight") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -546,6 +644,8 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     ps.message = FHStr(dict, @"message");
     ps.pc = [FHPc fromDictionary:FHNonNull(dict, @"pc")];
     ps.session = [FHSession fromDictionary:FHNonNull(dict, @"session")];
+    NSString *mic = [FHStr(dict, @"url_microphone") stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    ps.urlMicrophone = mic.length > 0 ? mic : nil;
     if (ps.session && ps.pc) {
         if (ps.session.pcName.length == 0) ps.session.pcName = ps.pc.name;
         ps.session.priceKopecks = ps.pc.priceKopecks;
@@ -563,6 +663,7 @@ static NSString * _Nullable FHStr(NSDictionary *d, NSString *key) {
     FHFavoriteResult *r = [FHFavoriteResult new];
     r.result = FHStr(dict, @"result");
     r.isFavorite = FHBool(dict, @"is_favorite");
+    r.isWant = FHBool(dict, @"is_want");
     r.comment = FHStr(dict, @"comment");
     return r;
 }

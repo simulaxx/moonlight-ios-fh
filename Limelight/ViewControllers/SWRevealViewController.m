@@ -27,6 +27,9 @@
 #import <QuartzCore/QuartzCore.h>
 
 #import "SWRevealViewController.h"
+#if !TARGET_OS_TV
+#import "FHGamepadService.h"
+#endif
 
 
 #pragma mark - StatusBar Helper Function
@@ -1437,6 +1440,9 @@ const int FrontViewPositionNone = 0xff;
         rearDeploymentCompletion();
         rightDeploymentCompletion();
         frontDeploymentCompletion();
+#if !TARGET_OS_TV
+        [[NSNotificationCenter defaultCenter] postNotificationName:FHGamepadServiceStateDidChangeNotification object:self];
+#endif
         [self _dequeue];
     };
     

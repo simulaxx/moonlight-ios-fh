@@ -5,8 +5,15 @@
 //
 
 #import "FHSessionsViewController.h"
+#import "FHGamesViewController.h"
+#import "FHPcViewController.h"
+#import "FHPcListViewController.h"
 #import "FHClient.h"
 #import "FHActions.h"
+#import "FHAutoPair.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
+#import "FHImageCache.h"
 
 static const NSUInteger kFHMaxReviewLength = 2000;
 static const NSInteger kFHSessionsPerPage = 24;
@@ -32,18 +39,24 @@ static NSString *FHStarsString(NSInteger rating) {
 
 static NSString *FHRatingDescription(NSInteger rating) {
     switch (rating) {
-        case 1: return @"1 из 5 - Ужасно";
-        case 2: return @"2 из 5 - Плохо";
-        case 3: return @"3 из 5 - Так себе";
-        case 4: return @"4 из 5 - Хорошо";
-        case 5: return @"5 из 5 - Отлично";
+        case 1: return @"1 из 5: ужасно";
+        case 2: return @"2 из 5: плохо";
+        case 3: return @"3 из 5: так себе";
+        case 4: return @"4 из 5: хорошо";
+        case 5: return @"5 из 5: отлично";
         default: return @"Выберите оценку от 1 до 5";
     }
 }
 
-@interface FHSessionsViewController ()
+@interface FHSessionsViewController () <FHGamepadNavigable>
 @property (nonatomic, strong) UISegmentedControl *statusControl;
 @property (nonatomic, strong) UIStackView *headerStack;
+@property (nonatomic, strong, nullable) NSNumber *filterPcId;
+@property (nonatomic, copy, nullable) NSString *filterPcName;
+@property (nonatomic, strong, nullable) NSNumber *filterGameId;
+@property (nonatomic, copy, nullable) NSString *filterGameName;
+@property (nonatomic, copy, nullable) NSString *filterDateStart;
+@property (nonatomic, copy, nullable) NSString *filterDateEnd;
 @property (nonatomic, strong) NSMutableArray<FHSession *> *sessions;
 @property (nonatomic) NSInteger page;
 @property (nonatomic) NSInteger totalCount;
@@ -52,6 +65,15 @@ static NSString *FHRatingDescription(NSInteger rating) {
 @property (nonatomic) NSUInteger requestToken;
 @property (nonatomic, copy, nullable) NSString *loadError;
 @end
+
+static NSString *FHSessionsFormatDateOffset(NSInteger daysOffset) {
+    NSDate *d = [[NSCalendar currentCalendar] dateByAddingUnit:NSCalendarUnitDay value:daysOffset toDate:[NSDate date] options:0] ?: [NSDate date];
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    df.timeZone = [NSTimeZone timeZoneWithName:@"Europe/Moscow"] ?: [NSTimeZone timeZoneForSecondsFromGMT:3 * 3600];
+    df.dateFormat = @"dd.MM.yyyy";
+    return [df stringFromDate:d];
+}
 
 @implementation FHSessionsViewController
 
@@ -72,20 +94,22 @@ static NSString *FHRatingDescription(NSInteger rating) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"Сессии";
+    self.tableView.cellLayoutMarginsFollowReadableWidth = NO;
     if (self.presentingViewController && self.navigationController.viewControllers.firstObject == self) {
-        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
-                                                                                             target:self action:@selector(close)];
+        self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemDone
+                                                                                  gamepadAction:FHGamepadActionBack
+                                                                                         target:self
+                                                                                       selector:@selector(close)];
     }
-    UIBarButtonItem *refresh = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
-                                                                             target:self action:@selector(refreshTriggered)];
-    refresh.accessibilityLabel = @"Обновить";
-    self.navigationItem.rightBarButtonItem = refresh;
+    [self updateBackGlyphBarItem];
+    [self updateRightBarButtons];
 
     self.statusControl = [[UISegmentedControl alloc] initWithItems:@[@"Все", @"Активные", @"Завершённые"]];
     self.statusControl.selectedSegmentIndex = 0;
     [self.statusControl addTarget:self action:@selector(statusFilterChanged) forControlEvents:UIControlEventValueChanged];
 
-    self.headerStack = [[UIStackView alloc] initWithArrangedSubviews:@[self.statusControl]];
+    UIView *segHeader = [FHGamepadGlyphView segmentedHeaderWithControl:self.statusControl];
+    self.headerStack = [[UIStackView alloc] initWithArrangedSubviews:@[segHeader]];
     self.headerStack.axis = UILayoutConstraintAxisVertical;
     self.headerStack.layoutMargins = UIEdgeInsetsMake(8, 16, 4, 16);
     self.headerStack.layoutMarginsRelativeArrangement = YES;
@@ -95,7 +119,41 @@ static NSString *FHRatingDescription(NSInteger rating) {
     self.refreshControl = [[UIRefreshControl alloc] init];
     [self.refreshControl addTarget:self action:@selector(refreshTriggered) forControlEvents:UIControlEventValueChanged];
 
-    [self loadReset:YES];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(authStateChanged)
+                                                 name:FHAuthStateDidChangeNotification
+                                               object:nil];
+
+    [self loadReset:YES forceRefresh:NO];
+}
+
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)authStateChanged {
+    [self.sessions removeAllObjects];
+    self.totalCount = -1;
+    self.hasMore = NO;
+    [self loadReset:YES forceRefresh:YES];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self updateBackGlyphBarItem];
+}
+
+- (void)updateBackGlyphBarItem {
+    if (self.navigationController && self.navigationController.viewControllers.firstObject != self) {
+        if ([FHGamepadService shared].isConnected) {
+            self.navigationItem.leftItemsSupplementBackButton = YES;
+            if (!self.navigationItem.leftBarButtonItem) {
+                self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView backGlyphBarButtonItemWithTarget:nil selector:nil];
+            }
+        } else {
+            self.navigationItem.leftBarButtonItem = nil;
+        }
+    }
 }
 
 - (void)viewDidLayoutSubviews {
@@ -120,6 +178,196 @@ static NSString *FHRatingDescription(NSInteger rating) {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
+- (BOOL)hasActiveFilters {
+    return (self.filterPcId != nil)
+        || (self.filterGameId != nil)
+        || (self.filterDateStart.length > 0)
+        || (self.filterDateEnd.length > 0);
+}
+
+- (void)updateRightBarButtons {
+    UIBarButtonItem *refresh = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemRefresh
+                                                                gamepadAction:FHGamepadActionRefresh
+                                                                       target:self
+                                                                     selector:@selector(refreshTriggered)];
+    refresh.accessibilityLabel = @"Обновить";
+    NSString *filterIcon = [self hasActiveFilters]
+        ? @"line.3.horizontal.decrease.circle.fill"
+        : @"line.3.horizontal.decrease.circle";
+    UIBarButtonItem *filterItem = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:filterIcon]
+                                                                   style:UIBarButtonItemStylePlain
+                                                                  target:self
+                                                                  action:@selector(filtersTapped:)];
+    filterItem.accessibilityLabel = @"Фильтры";
+    self.navigationItem.rightBarButtonItems = @[refresh, filterItem];
+}
+
+- (void)filtersTapped:(UIBarButtonItem *)sender {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Фильтры сессий"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak FHSessionsViewController *weakSelf = self;
+    NSString *gameTitle = self.filterGameId
+        ? [NSString stringWithFormat:@"Игра: %@ (изменить)", self.filterGameName.length ? self.filterGameName : [NSString stringWithFormat:@"#%@", self.filterGameId]]
+        : @"Выбрать игру…";
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:gameTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FHSessionsViewController *s = weakSelf; if (!s) return;
+        FHGamesViewController *g = [[FHGamesViewController alloc] initForSearch];
+        g.onPick = ^(FHGame *game) {
+            FHSessionsViewController *s2 = weakSelf;
+            if (!s2 || !game) return;
+            s2.filterGameId = @(game.gameId);
+            s2.filterGameName = game.name;
+            [s2 updateRightBarButtons];
+            [s2 statusFilterChanged];
+        };
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:g];
+        nav.modalPresentationStyle = UIModalPresentationPageSheet;
+        [s presentViewController:nav animated:YES completion:nil];
+    }]];
+
+    NSString *pcTitle = self.filterPcId
+        ? [NSString stringWithFormat:@"ПК: %@ (изменить)", self.filterPcName.length ? self.filterPcName : [NSString stringWithFormat:@"#%@", self.filterPcId]]
+        : @"Фильтр по ID ПК…";
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:pcTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [weakSelf promptPcFilter];
+    }]];
+
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Период дат…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [weakSelf promptDateRangeFromSender:sender];
+    }]];
+
+    if ([self hasActiveFilters]) {
+        [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Сбросить все фильтры" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            FHSessionsViewController *s = weakSelf; if (!s) return;
+            s.filterPcId = nil;
+            s.filterPcName = nil;
+            s.filterGameId = nil;
+            s.filterGameName = nil;
+            s.filterDateStart = nil;
+            s.filterDateEnd = nil;
+            [s updateRightBarButtons];
+            [s statusFilterChanged];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = sender;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptPcFilter {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Фильтр по ПК"
+                                                                   message:@"Введите числовой ID компьютера или оставьте пустым, чтобы сбросить."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"Например, 123";
+        tf.text = self.filterPcId ? [self.filterPcId stringValue] : @"";
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak FHSessionsViewController *weakSelf = self;
+    __weak UIAlertController *wa = alert;
+    [alert addAction:[UIAlertAction fh_actionWithTitle:@"Применить" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FHSessionsViewController *s = weakSelf; if (!s) return;
+        NSString *raw = [wa.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        NSInteger parsed = [raw integerValue];
+        if (parsed > 0) {
+            s.filterPcId = @(parsed);
+            s.filterPcName = nil;
+            for (FHSession *ses in s.sessions) {
+                if (ses.pcId == parsed && ses.pcName.length > 0) {
+                    s.filterPcName = ses.pcName;
+                    break;
+                }
+            }
+        } else {
+            s.filterPcId = nil;
+            s.filterPcName = nil;
+        }
+        [s updateRightBarButtons];
+        [s statusFilterChanged];
+    }]];
+    [alert addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+- (void)promptDateRangeFromSender:(UIBarButtonItem *)sender {
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Период дат (МСК)"
+                                                                   message:nil
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak FHSessionsViewController *weakSelf = self;
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Сегодня" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FHSessionsViewController *s = weakSelf; if (!s) return;
+        NSString *today = FHSessionsFormatDateOffset(0);
+        s.filterDateStart = today;
+        s.filterDateEnd = today;
+        [s updateRightBarButtons];
+        [s statusFilterChanged];
+    }]];
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Последние 7 дней" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FHSessionsViewController *s = weakSelf; if (!s) return;
+        s.filterDateStart = FHSessionsFormatDateOffset(-6);
+        s.filterDateEnd = FHSessionsFormatDateOffset(0);
+        [s updateRightBarButtons];
+        [s statusFilterChanged];
+    }]];
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Последние 30 дней" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FHSessionsViewController *s = weakSelf; if (!s) return;
+        s.filterDateStart = FHSessionsFormatDateOffset(-29);
+        s.filterDateEnd = FHSessionsFormatDateOffset(0);
+        [s updateRightBarButtons];
+        [s statusFilterChanged];
+    }]];
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Указать вручную (ДД.ММ.ГГГГ)…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        [weakSelf promptCustomDateRange];
+    }]];
+    if (self.filterDateStart.length > 0 || self.filterDateEnd.length > 0) {
+        [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Сбросить даты" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+            FHSessionsViewController *s = weakSelf; if (!s) return;
+            s.filterDateStart = nil;
+            s.filterDateEnd = nil;
+            [s updateRightBarButtons];
+            [s statusFilterChanged];
+        }]];
+    }
+    [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.barButtonItem = sender;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptCustomDateRange {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Период дат"
+                                                                   message:@"Формат ДД.ММ.ГГГГ. Любое поле можно оставить пустым."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"С даты (date_start)";
+        tf.text = self.filterDateStart ?: @"";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"По дату (date_end)";
+        tf.text = self.filterDateEnd ?: @"";
+        tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak FHSessionsViewController *weakSelf = self;
+    __weak UIAlertController *wa = alert;
+    [alert addAction:[UIAlertAction fh_actionWithTitle:@"Применить" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        FHSessionsViewController *s = weakSelf; if (!s) return;
+        NSString *dsRaw = wa.textFields.firstObject.text ?: @"";
+        NSString *deRaw = (wa.textFields.count > 1) ? (wa.textFields[1].text ?: @"") : @"";
+        NSString *ds = [dsRaw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        NSString *de = [deRaw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+        s.filterDateStart = ds.length > 0 ? ds : nil;
+        s.filterDateEnd = de.length > 0 ? de : nil;
+        [s updateRightBarButtons];
+        [s statusFilterChanged];
+    }]];
+    [alert addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (nullable NSNumber *)selectedStatusFilter {
     switch (self.statusControl.selectedSegmentIndex) {
         case 1: return @1;
@@ -129,18 +377,19 @@ static NSString *FHRatingDescription(NSInteger rating) {
 }
 
 - (void)statusFilterChanged {
+    [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
     [self.sessions removeAllObjects];
     self.totalCount = -1;
     self.hasMore = NO;
     self.page = 1;
-    [self loadReset:YES];
+    [self loadReset:YES forceRefresh:NO];
 }
 
 - (void)refreshTriggered {
-    [self loadReset:YES];
+    [self loadReset:YES forceRefresh:YES];
 }
 
-- (void)loadReset:(BOOL)reset {
+- (void)loadReset:(BOOL)reset forceRefresh:(BOOL)forceRefresh {
     if (!reset && self.loading) return;
     NSInteger targetPage = reset ? 1 : MAX(self.page + 1, 1);
     NSUInteger token = ++self.requestToken;
@@ -152,13 +401,14 @@ static NSString *FHRatingDescription(NSInteger rating) {
 
     __weak FHSessionsViewController *weakSelf = self;
     [[FHClient shared] fetchSessionsWithStatus:[self selectedStatusFilter]
-                                          pcId:nil
-                                        gameId:nil
-                                     dateStart:nil
-                                       dateEnd:nil
+                                          pcId:self.filterPcId
+                                        gameId:self.filterGameId
+                                     dateStart:self.filterDateStart
+                                       dateEnd:self.filterDateEnd
                                           page:targetPage
                                        perPage:kFHSessionsPerPage
                                   expandReview:YES
+                                  forceRefresh:forceRefresh
                                     completion:^(FHSessionListPage *pageResult, NSError *error) {
         FHSessionsViewController *s = weakSelf;
         if (!s || s.requestToken != token) return;
@@ -183,6 +433,7 @@ static NSString *FHRatingDescription(NSInteger rating) {
         s.totalCount = pageResult.totalCount;
         s.hasMore = pageResult.hasMore;
         [s.tableView reloadData];
+        if (reset) [s.tableView fh_animateStaggeredReveal];
     }];
 }
 
@@ -191,19 +442,40 @@ static NSString *FHRatingDescription(NSInteger rating) {
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
-    if (self.sessions.count == 0) return 1;
+    if (self.sessions.count == 0) {
+        if (self.loading && self.loadError.length == 0) return 5;
+        return 1;
+    }
     return (NSInteger)self.sessions.count + (self.hasMore ? 1 : 0);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
-    if (self.totalCount >= 0) {
-        return [NSString stringWithFormat:@"Сессии (%ld)", (long)self.totalCount];
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSString *base = (self.totalCount >= 0)
+        ? [NSString stringWithFormat:@"Сессии (%ld)", (long)self.totalCount]
+        : @"Сессии";
+    [parts addObject:base];
+    if (self.filterPcId) {
+        [parts addObject:(self.filterPcName.length ? self.filterPcName : [NSString stringWithFormat:@"ПК #%@", self.filterPcId])];
     }
-    return @"Сессии";
+    if (self.filterGameId) {
+        [parts addObject:(self.filterGameName.length ? self.filterGameName : [NSString stringWithFormat:@"Игра #%@", self.filterGameId])];
+    }
+    if (self.filterDateStart.length && self.filterDateEnd.length) {
+        [parts addObject:[NSString stringWithFormat:@"%@..%@", self.filterDateStart, self.filterDateEnd]];
+    } else if (self.filterDateStart.length) {
+        [parts addObject:[NSString stringWithFormat:@"с %@", self.filterDateStart]];
+    } else if (self.filterDateEnd.length) {
+        [parts addObject:[NSString stringWithFormat:@"по %@", self.filterDateEnd]];
+    }
+    return [parts componentsJoinedByString:@" · "];
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)ip {
     if (self.sessions.count == 0) {
+        if (self.loading && self.loadError.length == 0) {
+            return [FHSkeletonTableCell dequeueInTableView:tableView style:FHSkeletonStyleSessionRow];
+        }
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"state"]
             ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"state"];
         cell.accessoryType = UITableViewCellAccessoryNone;
@@ -212,10 +484,6 @@ static NSString *FHRatingDescription(NSInteger rating) {
             cell.textLabel.text = [NSString stringWithFormat:@"Ошибка: %@\nНажмите, чтобы повторить", self.loadError];
             cell.textLabel.textColor = [UIColor systemRedColor];
             cell.selectionStyle = UITableViewCellSelectionStyleDefault;
-        } else if (self.loading) {
-            cell.textLabel.text = @"Загрузка сессий…";
-            cell.textLabel.textColor = [UIColor secondaryLabelColor];
-            cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else {
             NSInteger idx = self.statusControl.selectedSegmentIndex;
             cell.textLabel.text = idx == 1 ? @"Активных сессий нет" : (idx == 2 ? @"Завершённых сессий нет" : @"Сессий пока нет");
@@ -237,14 +505,17 @@ static NSString *FHRatingDescription(NSInteger rating) {
 
     FHSession *s = self.sessions[ip.row];
     UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"session"]
-        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"session"];
-    NSString *dot = s.active ? @"🟢" : @"⚪️";
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"session"];
     NSString *pcTitle = FHSessionDisplayTitle(s);
-    cell.textLabel.text = s.gameName.length
-        ? [NSString stringWithFormat:@"%@ %@ · %@", dot, pcTitle, s.gameName]
-        : [NSString stringWithFormat:@"%@ %@", dot, pcTitle];
-    cell.textLabel.textColor = [UIColor labelColor];
-    cell.textLabel.numberOfLines = 2;
+    UIListContentConfiguration *cfg = [UIListContentConfiguration subtitleCellConfiguration];
+    UIImageSymbolConfiguration *dotCfg = [UIImageSymbolConfiguration configurationWithPointSize:9.0 weight:UIFontWeightRegular];
+    cfg.image = [UIImage systemImageNamed:@"circle.fill" withConfiguration:dotCfg];
+    cfg.imageProperties.tintColor = s.active ? [UIColor systemGreenColor] : [UIColor tertiaryLabelColor];
+    cfg.text = s.gameName.length
+        ? [NSString stringWithFormat:@"%@ · %@", pcTitle, s.gameName]
+        : pcTitle;
+    cfg.textProperties.color = [UIColor labelColor];
+    cfg.textProperties.numberOfLines = 2;
 
     NSMutableArray<NSString *> *bits = [NSMutableArray array];
     NSString *statusText = s.statusText.length ? s.statusText : (s.active ? @"Активна" : @"Завершена");
@@ -264,26 +535,34 @@ static NSString *FHRatingDescription(NSInteger rating) {
         reviewText = @"Без отзыва";
     }
 
-    cell.detailTextLabel.text = reviewText.length
+    cfg.secondaryText = reviewText.length
         ? [NSString stringWithFormat:@"%@\n%@", [bits componentsJoinedByString:@" · "], reviewText]
         : [bits componentsJoinedByString:@" · "];
-    cell.detailTextLabel.numberOfLines = 0;
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cfg.secondaryTextProperties.numberOfLines = 0;
+    cfg.secondaryTextProperties.color = [UIColor secondaryLabelColor];
+    cell.contentConfiguration = cfg;
     cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     return cell;
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayCell:(UITableViewCell *)cell forRowAtIndexPath:(NSIndexPath *)ip {
+    if (!self.hasMore || self.loading || self.sessions.count == 0) return;
+    if (ip.row >= MAX(0, (NSInteger)self.sessions.count - 4)) {
+        [self loadReset:NO forceRefresh:NO];
+    }
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tableView deselectRowAtIndexPath:ip animated:YES];
     if (self.sessions.count == 0) {
         if (self.loadError.length > 0 && !self.loading) {
-            [self loadReset:YES];
+            [self loadReset:YES forceRefresh:YES];
         }
         return;
     }
     if ((NSUInteger)ip.row >= self.sessions.count) {
-        [self loadReset:NO];
+        [self loadReset:NO forceRefresh:NO];
         [tableView reloadRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationNone];
         return;
     }
@@ -293,10 +572,139 @@ static NSString *FHRatingDescription(NSInteger rating) {
     detail.onChange = ^{
         FHSessionsViewController *s = weakSelf;
         if (!s) return;
-        [s loadReset:YES];
+        [s loadReset:YES forceRefresh:YES];
         if (s.onChange) s.onChange();
     };
     [self.navigationController pushViewController:detail animated:YES];
+}
+
+- (void)openPcCardForId:(NSInteger)pcId {
+    if (pcId <= 0) return;
+    __weak FHSessionsViewController *weakSelf = self;
+    [[FHClient shared] fetchPcView:pcId expandGames:YES completion:^(FHPc *pc, NSError *err) {
+        FHSessionsViewController *s = weakSelf;
+        if (!s) return;
+        if (err || !pc) {
+            [FHActions showError:err.localizedDescription ?: @"Не удалось загрузить карточку ПК" from:s];
+            return;
+        }
+        FHPcViewController *pcVC = [[FHPcViewController alloc] initWithPc:pc];
+        pcVC.onChange = ^{
+            FHSessionsViewController *s2 = weakSelf;
+            if (!s2) return;
+            [s2 loadReset:YES forceRefresh:YES];
+            if (s2.onChange) s2.onChange();
+        };
+        [s.navigationController pushViewController:pcVC animated:YES];
+    }];
+}
+
+- (void)openGameCardForId:(NSInteger)gameId {
+    if (gameId <= 0) return;
+    __weak FHSessionsViewController *weakSelf = self;
+    [[FHClient shared] fetchGameView:gameId completion:^(FHGame *game, NSError *err) {
+        FHSessionsViewController *s = weakSelf;
+        if (!s) return;
+        if (err || !game) {
+            [FHActions showError:err.localizedDescription ?: @"Не удалось загрузить карточку игры" from:s];
+            return;
+        }
+        FHGameDetailViewController *detail = [[FHGameDetailViewController alloc] initWithGame:game];
+        detail.pickButtonTitle = @"Найти ПК с этой игрой";
+        detail.onPick = ^(FHGame *picked) {
+            FHSessionsViewController *s2 = weakSelf;
+            if (!s2 || !picked) return;
+            FHPcListViewController *listVC = [[FHPcListViewController alloc] initWithInitialGameFilter:picked];
+            listVC.onSessionOrBalanceChange = ^{
+                FHSessionsViewController *s3 = weakSelf;
+                if (!s3) return;
+                [s3 loadReset:YES forceRefresh:YES];
+                if (s3.onChange) s3.onChange();
+            };
+            [s2.navigationController pushViewController:listVC animated:YES];
+        };
+        [s.navigationController pushViewController:detail animated:YES];
+    }];
+}
+
+- (nullable UIContextMenuConfiguration *)tableView:(UITableView *)tableView
+         contextMenuConfigurationForRowAtIndexPath:(NSIndexPath *)indexPath
+                                             point:(CGPoint)point {
+    if (self.sessions.count == 0 || (NSUInteger)indexPath.row >= self.sessions.count) return nil;
+    FHSession *ses = self.sessions[indexPath.row];
+    BOOL canPc = (ses.pcId > 0);
+    BOOL canGame = (ses.gameId && ses.gameId.integerValue > 0);
+    if (!canPc && !canGame) return nil;
+    __weak FHSessionsViewController *weakSelf = self;
+    return [UIContextMenuConfiguration configurationWithIdentifier:nil previewProvider:nil actionProvider:^UIMenu *(NSArray<UIMenuElement *> *suggestedActions) {
+        NSMutableArray<UIAction *> *actions = [NSMutableArray array];
+        if (canPc && !ses.active) {
+            NSInteger pcId = ses.pcId;
+            NSNumber *gid = (ses.gameId && ses.gameId.integerValue > 0) ? ses.gameId : nil;
+            NSString *pcTitle = FHSessionDisplayTitle(ses);
+            [actions addObject:[UIAction actionWithTitle:@"Запустить этот ПК снова"
+                                                   image:[UIImage systemImageNamed:@"play.fill"]
+                                              identifier:nil
+                                                 handler:^(__kindof UIAction *action) {
+                FHSessionsViewController *s = weakSelf;
+                if (!s) return;
+                [FHAutoPair confirmAndRunForPcId:pcId name:pcTitle gameId:gid priceKopecks:0 from:(s.navigationController ?: s) completion:^(BOOL booked) {
+                    if (booked) {
+                        [s loadReset:YES forceRefresh:YES];
+                        if (s.onChange) s.onChange();
+                    }
+                }];
+            }]];
+        }
+        if (canPc) {
+            NSInteger pcId = ses.pcId;
+            [actions addObject:[UIAction actionWithTitle:@"Карточка компьютера"
+                                                   image:[UIImage systemImageNamed:@"desktopcomputer"]
+                                              identifier:nil
+                                                 handler:^(__kindof UIAction *action) {
+                [weakSelf openPcCardForId:pcId];
+            }]];
+        }
+        if (canGame) {
+            NSInteger gameId = ses.gameId.integerValue;
+            [actions addObject:[UIAction actionWithTitle:@"Карточка игры"
+                                                   image:[UIImage systemImageNamed:@"gamecontroller"]
+                                              identifier:nil
+                                                 handler:^(__kindof UIAction *action) {
+                [weakSelf openGameCardForId:gameId];
+            }]];
+        }
+        return [UIMenu menuWithTitle:@"" children:actions];
+    }];
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionRefresh) {
+        [self refreshTriggered];
+        return YES;
+    }
+    if (action == FHGamepadActionPrevTab || action == FHGamepadActionNextTab) {
+        NSInteger count = self.statusControl.numberOfSegments;
+        if (count > 0) {
+            NSInteger idx = self.statusControl.selectedSegmentIndex;
+            NSInteger next = (action == FHGamepadActionPrevTab)
+                ? ((idx + count - 1) % count)
+                : ((idx + 1) % count);
+            if (next != idx) {
+                self.statusControl.selectedSegmentIndex = next;
+                [self statusFilterChanged];
+            }
+        }
+        return YES;
+    }
+    return NO;
+}
+
+- (void)fh_gamepadStateDidChange {
+    [self updateBackGlyphBarItem];
+    [self.view setNeedsLayout];
 }
 
 @end
@@ -310,15 +718,19 @@ typedef NS_ENUM(NSInteger, FHSessionDetailSection) {
 
 typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
     FHSessionDetailActionOpenMoonlight = 1,
-    FHSessionDetailActionCloseSession = 2,
-    FHSessionDetailActionReview = 3,
+    FHSessionDetailActionOpenMicrophone = 2,
+    FHSessionDetailActionCloseSession = 3,
+    FHSessionDetailActionReview = 4,
+    FHSessionDetailActionOpenPcCard = 5,
+    FHSessionDetailActionOpenGameCard = 6,
+    FHSessionDetailActionPlayAgain = 7,
 };
 
 @interface FHReviewViewController ()
 @property (nonatomic, strong, nullable) FHReview *initialReview;
 @end
 
-@interface FHSessionDetailViewController ()
+@interface FHSessionDetailViewController () <FHGamepadNavigable>
 @property (nonatomic, strong) FHSession *session;
 @property (nonatomic, strong, nullable) FHReview *review;
 @property (nonatomic, strong) NSArray<NSArray<NSString *> *> *infoRows;
@@ -327,9 +739,11 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
 @property (nonatomic) BOOL loadingView;
 @property (nonatomic) BOOL loadingReview;
 @property (nonatomic) BOOL resolvingAddress;
+@property (nonatomic) BOOL loadingEntity;
 @property (nonatomic) NSUInteger refreshToken;
 @property (nonatomic, copy, nullable) NSString *loadError;
 @property (nonatomic, copy, nullable) NSString *reviewError;
+@property (nonatomic, copy, nullable) NSString *microphoneURL;
 @end
 
 @implementation FHSessionDetailViewController
@@ -338,6 +752,8 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
     if ((self = [super initWithStyle:UITableViewStyleInsetGrouped])) {
         _session = session;
         _review = session.review;
+        _microphoneURL = [[FHClient shared] cachedMicrophoneURLForSession:session.sessionId]
+            ?: [[FHClient shared] cachedMicrophoneURLForPc:session.pcId];
         self.title = [NSString stringWithFormat:@"Сессия #%ld", (long)session.sessionId];
     }
     return self;
@@ -345,8 +761,12 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    UIBarButtonItem *refresh = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
-                                                                             target:self action:@selector(refresh)];
+    self.tableView.cellLayoutMarginsFollowReadableWidth = NO;
+    [self updateBackGlyphBarItem];
+    UIBarButtonItem *refresh = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemRefresh
+                                                                gamepadAction:FHGamepadActionRefresh
+                                                                       target:self
+                                                                     selector:@selector(refresh)];
     refresh.accessibilityLabel = @"Обновить";
     self.navigationItem.rightBarButtonItem = refresh;
 
@@ -355,6 +775,77 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
 
     [self rebuild];
     [self refresh];
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self updateBackGlyphBarItem];
+}
+
+- (void)updateBackGlyphBarItem {
+    if (self.navigationController && self.navigationController.viewControllers.firstObject != self) {
+        if ([FHGamepadService shared].isConnected) {
+            self.navigationItem.leftItemsSupplementBackButton = YES;
+            if (!self.navigationItem.leftBarButtonItem) {
+                self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView backGlyphBarButtonItemWithTarget:nil selector:nil];
+            }
+        } else {
+            self.navigationItem.leftBarButtonItem = nil;
+        }
+    }
+}
+
+- (void)openPcCard {
+    if (self.loadingEntity || self.session.pcId <= 0) return;
+    self.loadingEntity = YES;
+    __weak FHSessionDetailViewController *weakSelf = self;
+    [[FHClient shared] fetchPcView:self.session.pcId expandGames:YES completion:^(FHPc *pc, NSError *err) {
+        FHSessionDetailViewController *s = weakSelf;
+        if (!s) return;
+        s.loadingEntity = NO;
+        if (err || !pc) {
+            [FHActions showError:err.localizedDescription ?: @"Не удалось загрузить карточку ПК" from:s];
+            return;
+        }
+        FHPcViewController *pcVC = [[FHPcViewController alloc] initWithPc:pc];
+        pcVC.onChange = ^{
+            FHSessionDetailViewController *s2 = weakSelf;
+            if (!s2) return;
+            [s2 refresh];
+            if (s2.onChange) s2.onChange();
+        };
+        [s.navigationController pushViewController:pcVC animated:YES];
+    }];
+}
+
+- (void)openGameCard {
+    if (self.loadingEntity || !self.session.gameId || self.session.gameId.integerValue <= 0) return;
+    self.loadingEntity = YES;
+    __weak FHSessionDetailViewController *weakSelf = self;
+    [[FHClient shared] fetchGameView:self.session.gameId.integerValue completion:^(FHGame *game, NSError *err) {
+        FHSessionDetailViewController *s = weakSelf;
+        if (!s) return;
+        s.loadingEntity = NO;
+        if (err || !game) {
+            [FHActions showError:err.localizedDescription ?: @"Не удалось загрузить карточку игры" from:s];
+            return;
+        }
+        FHGameDetailViewController *detail = [[FHGameDetailViewController alloc] initWithGame:game];
+        detail.pickButtonTitle = @"Найти ПК с этой игрой";
+        detail.onPick = ^(FHGame *picked) {
+            FHSessionDetailViewController *s2 = weakSelf;
+            if (!s2 || !picked) return;
+            FHPcListViewController *listVC = [[FHPcListViewController alloc] initWithInitialGameFilter:picked];
+            listVC.onSessionOrBalanceChange = ^{
+                FHSessionDetailViewController *s3 = weakSelf;
+                if (!s3) return;
+                [s3 refresh];
+                if (s3.onChange) s3.onChange();
+            };
+            [s2.navigationController pushViewController:listVC animated:YES];
+        };
+        [s.navigationController pushViewController:detail animated:YES];
+    }];
 }
 
 - (void)refresh {
@@ -378,6 +869,19 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
             s.loadError = nil;
         } else if (err) {
             s.loadError = err.localizedDescription ?: @"Не удалось загрузить детали сессии";
+        }
+
+        if (s.session.active && s.session.pcId > 0) {
+            [[FHClient shared] fetchPlaySuccessForPc:s.session.pcId withResume:NO completion:^(FHPlaySuccess *ps, NSInteger st, NSError *psErr) {
+                FHSessionDetailViewController *sMic = weakSelf;
+                if (!sMic || sMic.refreshToken != token) return;
+                if (ps && [FHActions isValidMicrophoneURLString:ps.urlMicrophone]) {
+                    sMic.microphoneURL = ps.urlMicrophone;
+                    [sMic rebuild];
+                }
+            }];
+        } else {
+            s.microphoneURL = nil;
         }
 
         if (!err && (s.session.hasReview || s.review != nil)) {
@@ -421,7 +925,7 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
         : (ses.gameId && ses.gameId.integerValue > 0 ? [NSString stringWithFormat:@"Игра #%@", ses.gameId] : @"-");
     [info addObject:@[@"Игра", gameText]];
     NSString *statusLabel = ses.statusText.length ? ses.statusText : (ses.active ? @"Активна" : @"Завершена");
-    [info addObject:@[@"Статус", [NSString stringWithFormat:@"%@ %@", ses.active ? @"🟢" : @"⚪️", statusLabel]]];
+    [info addObject:@[@"Статус", statusLabel]];
     [info addObject:@[@"Начало", ses.dateStart.length ? ses.dateStart : @"-"]];
     [info addObject:@[@"Окончание", ses.dateEnd.length ? ses.dateEnd : (ses.active ? @"идёт сейчас" : @"-")]];
     [info addObject:@[@"Длительность", ses.duration ? [NSString stringWithFormat:@"%ld", (long)ses.duration.integerValue] : @"-"]];
@@ -457,8 +961,14 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
     self.reviewRows = revRows;
 
     NSMutableArray<NSNumber *> *actions = [NSMutableArray array];
+    if (!ses.active && ses.pcId > 0) [actions addObject:@(FHSessionDetailActionPlayAgain)];
+    if (ses.pcId > 0) [actions addObject:@(FHSessionDetailActionOpenPcCard)];
+    if (ses.gameId && ses.gameId.integerValue > 0) [actions addObject:@(FHSessionDetailActionOpenGameCard)];
     if (ses.active) {
         if (ses.pcId > 0) [actions addObject:@(FHSessionDetailActionOpenMoonlight)];
+        if ([FHActions isValidMicrophoneURLString:self.microphoneURL]) {
+            [actions addObject:@(FHSessionDetailActionOpenMicrophone)];
+        }
         [actions addObject:@(FHSessionDetailActionCloseSession)];
     }
     if (!ses.active || hasReview) {
@@ -510,7 +1020,17 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
         cell.textLabel.text = self.infoRows[ip.row][0];
         cell.detailTextLabel.text = self.infoRows[ip.row][1];
         cell.detailTextLabel.numberOfLines = 2;
-        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        BOOL canTapPc = (ip.row == 1 && self.session.pcId > 0);
+        BOOL canTapGame = (ip.row == 2 && self.session.gameId && self.session.gameId.integerValue > 0);
+        if (canTapPc || canTapGame) {
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+            cell.detailTextLabel.textColor = self.view.tintColor;
+        } else {
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+        }
         return cell;
     }
 
@@ -545,9 +1065,27 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
     cell.selectionStyle = UITableViewCellSelectionStyleDefault;
     cell.accessoryType = UITableViewCellAccessoryNone;
     switch (act) {
+        case FHSessionDetailActionPlayAgain:
+            cell.textLabel.text = @"Запустить этот ПК снова";
+            cell.textLabel.textColor = [UIColor systemGreenColor];
+            break;
+        case FHSessionDetailActionOpenPcCard:
+            cell.textLabel.text = @"Карточка компьютера";
+            cell.textLabel.textColor = self.view.tintColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            break;
+        case FHSessionDetailActionOpenGameCard:
+            cell.textLabel.text = @"Карточка игры";
+            cell.textLabel.textColor = self.view.tintColor;
+            cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+            break;
         case FHSessionDetailActionOpenMoonlight:
-            cell.textLabel.text = self.resolvingAddress ? @"Поиск адреса Moonlight…" : @"Открыть ПК в Moonlight";
+            cell.textLabel.text = self.resolvingAddress ? @"Поиск адреса ПК…" : @"Подключиться к ПК";
             cell.textLabel.textColor = self.resolvingAddress ? [UIColor secondaryLabelColor] : self.view.tintColor;
+            break;
+        case FHSessionDetailActionOpenMicrophone:
+            cell.textLabel.text = @"Подключить микрофон";
+            cell.textLabel.textColor = self.view.tintColor;
             break;
         case FHSessionDetailActionCloseSession:
             cell.textLabel.text = @"Завершить сессию…";
@@ -569,11 +1107,39 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tableView deselectRowAtIndexPath:ip animated:YES];
+    if (ip.section == FHSessionDetailSectionInfo) {
+        if (ip.row == 1 && self.session.pcId > 0) {
+            [self openPcCard];
+        } else if (ip.row == 2 && self.session.gameId && self.session.gameId.integerValue > 0) {
+            [self openGameCard];
+        }
+        return;
+    }
     if (ip.section != FHSessionDetailSectionActions || (NSUInteger)ip.row >= self.actionKinds.count) return;
     FHSessionDetailAction act = (FHSessionDetailAction)self.actionKinds[ip.row].integerValue;
     __weak FHSessionDetailViewController *weakSelf = self;
 
     switch (act) {
+        case FHSessionDetailActionPlayAgain: {
+            if (self.session.pcId <= 0) return;
+            NSNumber *gid = (self.session.gameId && self.session.gameId.integerValue > 0) ? self.session.gameId : nil;
+            NSString *pcTitle = FHSessionDisplayTitle(self.session);
+            [FHAutoPair confirmAndRunForPcId:self.session.pcId name:pcTitle gameId:gid priceKopecks:0 from:(self.navigationController ?: self) completion:^(BOOL booked) {
+                FHSessionDetailViewController *s = weakSelf;
+                if (!s || !booked) return;
+                [s refresh];
+                if (s.onChange) s.onChange();
+            }];
+            break;
+        }
+        case FHSessionDetailActionOpenPcCard: {
+            [self openPcCard];
+            break;
+        }
+        case FHSessionDetailActionOpenGameCard: {
+            [self openGameCard];
+            break;
+        }
         case FHSessionDetailActionOpenMoonlight: {
             if (self.resolvingAddress || self.session.pcId <= 0) return;
             self.resolvingAddress = YES;
@@ -584,6 +1150,10 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
                 s.resolvingAddress = NO;
                 [s rebuild];
             }];
+            break;
+        }
+        case FHSessionDetailActionOpenMicrophone: {
+            [FHActions openMicrophoneURLString:self.microphoneURL from:self];
             break;
         }
         case FHSessionDetailActionCloseSession: {
@@ -619,6 +1189,20 @@ typedef NS_ENUM(NSInteger, FHSessionDetailAction) {
     }
 }
 
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionRefresh) {
+        [self refresh];
+        return YES;
+    }
+    return NO;
+}
+
+- (void)fh_gamepadStateDidChange {
+    [self updateBackGlyphBarItem];
+}
+
 @end
 
 typedef NS_ENUM(NSInteger, FHReviewSection) {
@@ -630,7 +1214,7 @@ typedef NS_ENUM(NSInteger, FHReviewSection) {
     FHReviewSectionCount,
 };
 
-@interface FHReviewViewController () <UITextViewDelegate, UIAdaptivePresentationControllerDelegate>
+@interface FHReviewViewController () <UITextViewDelegate, UIAdaptivePresentationControllerDelegate, FHGamepadNavigable>
 @property (nonatomic) NSInteger sessionId;
 @property (nonatomic, copy, nullable) NSString *sessionTitle;
 @property (nonatomic, strong, nullable) FHReview *loadedReview;
@@ -669,13 +1253,18 @@ typedef NS_ENUM(NSInteger, FHReviewSection) {
     self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
 
     if (self.presentingViewController && self.navigationController.viewControllers.firstObject == self) {
-        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-                                                                                             target:self action:@selector(cancelTapped)];
+        self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemCancel
+                                                                                  gamepadAction:FHGamepadActionBack
+                                                                                         target:self
+                                                                                       selector:@selector(cancelTapped)];
+    } else {
+        [FHGamepadGlyphView configureBackGlyphForViewController:self];
     }
 
-    self.saveBarItem = [[UIBarButtonItem alloc] initWithTitle:@"Сохранить"
-                                                        style:UIBarButtonItemStyleDone
-                                                       target:self action:@selector(submitTapped)];
+    self.saveBarItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemSave
+                                                         gamepadAction:FHGamepadActionRefresh
+                                                                target:self
+                                                              selector:@selector(submitTapped)];
     UIActivityIndicatorView *barSpin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
     [barSpin startAnimating];
     self.spinnerBarItem = [[UIBarButtonItem alloc] initWithCustomView:barSpin];
@@ -844,8 +1433,14 @@ typedef NS_ENUM(NSInteger, FHReviewSection) {
     self.modalInPresentation = self.submitting;
     self.navigationController.modalInPresentation = self.submitting;
     self.navigationItem.leftBarButtonItem.enabled = !self.submitting;
+    if ([self.navigationItem.leftBarButtonItem.customView isKindOfClass:[UIControl class]]) {
+        ((UIControl *)self.navigationItem.leftBarButtonItem.customView).enabled = !self.submitting;
+    }
     self.navigationItem.rightBarButtonItem = self.submitting ? self.spinnerBarItem : self.saveBarItem;
     self.saveBarItem.enabled = !self.submitting;
+    if ([self.saveBarItem.customView isKindOfClass:[UIControl class]]) {
+        ((UIControl *)self.saveBarItem.customView).enabled = !self.submitting;
+    }
 }
 
 - (void)dismissKeyboard {
@@ -1098,6 +1693,55 @@ typedef NS_ENUM(NSInteger, FHReviewSection) {
     if (ip.section == FHReviewSectionSubmit) {
         [self submitTapped];
     }
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadDirection:(FHGamepadDirection)direction {
+    if (direction != FHGamepadDirectionLeft && direction != FHGamepadDirectionRight) {
+        return NO;
+    }
+    for (NSUInteger i = 0; i < self.starButtons.count; i++) {
+        if (self.starButtons[i].layer.borderWidth > 1.0) {
+            NSInteger curIdx = (NSInteger)i;
+            NSInteger nextIdx = (direction == FHGamepadDirectionLeft)
+                ? MAX(0, curIdx - 1)
+                : MIN((NSInteger)self.starButtons.count - 1, curIdx + 1);
+            self.userEdited = YES;
+            self.selectedRating = nextIdx + 1;
+            [self updateFormState];
+            return NO;
+        }
+    }
+    UITableViewCell *ratingCell = [self.tableView cellForRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:FHReviewSectionRating]];
+    if (ratingCell && ratingCell.layer.borderWidth > 1.0) {
+        NSInteger cur = self.selectedRating;
+        NSInteger next = (direction == FHGamepadDirectionLeft)
+            ? MAX(1, (cur > 1 ? cur - 1 : 1))
+            : MIN(5, (cur > 0 ? cur + 1 : 1));
+        self.userEdited = YES;
+        self.selectedRating = next;
+        [self updateFormState];
+        return YES;
+    }
+    return NO;
+}
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionRefresh) {
+        [self submitTapped];
+        return YES;
+    }
+    if (action == FHGamepadActionBack) {
+        if (self.commentTextView.isFirstResponder) {
+            return NO;
+        }
+        if (!self.submitting) {
+            [self cancelTapped];
+        }
+        return YES;
+    }
+    return NO;
 }
 
 @end

@@ -11,8 +11,8 @@
 
 NSString *const FHPingUpdatedNotification = @"FHPingUpdatedNotification";
 
-static const NSUInteger kMaxProbes = 3;
-static const NSUInteger kMaxPreviewFetches = 2;
+static const NSUInteger kMaxProbes = 8;
+static const NSUInteger kMaxPreviewFetches = 4;
 
 @implementation FHPingResult
 @end
@@ -39,7 +39,7 @@ static const NSUInteger kMaxPreviewFetches = 2;
         _queue = [NSMutableOrderedSet orderedSet];
         _inFlight = [NSMutableSet set];
         _previewFailedAt = [NSMutableDictionary dictionary];
-        _minInterval = 30;
+        _minInterval = 120;
     }
     return self;
 }
@@ -52,6 +52,25 @@ static const NSUInteger kMaxPreviewFetches = 2;
     @synchronized (self) {
         return [self.inFlight containsObject:@(pcId)] || [self.queue containsObject:@(pcId)];
     }
+}
+
+- (NSInteger)measuredCountForPcIds:(NSArray<NSNumber *> *)pcIds {
+    NSInteger count = 0;
+    @synchronized (self) {
+        for (NSNumber *n in pcIds) {
+            if (self.results[n] != nil) count++;
+        }
+    }
+    return count;
+}
+
+- (BOOL)hasPendingForPcIds:(NSArray<NSNumber *> *)pcIds {
+    @synchronized (self) {
+        for (NSNumber *n in pcIds) {
+            if ([self.inFlight containsObject:n] || [self.queue containsObject:n]) return YES;
+        }
+    }
+    return NO;
 }
 
 - (void)requestPcs:(NSArray<NSNumber *> *)pcIds force:(BOOL)force {
@@ -148,7 +167,7 @@ static const NSUInteger kMaxPreviewFetches = 2;
     }
     self.probes += 1;
     __weak FHPingService *weakSelf = self;
-    [FHPing tcpPingHost:host port:port timeout:2 completion:^(NSInteger ms) {
+    [FHPing tcpPingHost:host port:port timeout:1.5 completion:^(NSInteger ms) {
         FHPingService *s = weakSelf; if (!s) return;
         s.probes -= 1;
         [s finish:n ms:(ms == 0 ? 1 : ms) target:addr];

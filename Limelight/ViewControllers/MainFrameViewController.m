@@ -45,6 +45,18 @@
 
 #include <Limelight.h>
 
+#if !TARGET_OS_TV
+static const NSInteger kFHEndSessionCardTag = 9001;
+#endif
+
+static inline UIAlertAction* FHMakeAlertAction(NSString* title, UIAlertActionStyle style, void (^handler)(UIAlertAction*)) {
+#if !TARGET_OS_TV
+    return [UIAlertAction fh_actionWithTitle:title style:style handler:handler];
+#else
+    return [UIAlertAction actionWithTitle:title style:style handler:handler];
+#endif
+}
+
 @implementation MainFrameViewController {
     NSOperationQueue* _opQueue;
     TemporaryHost* _selectedHost;
@@ -70,10 +82,14 @@
     UITapGestureRecognizer* _menuRecognizer;
 #else
     UIBarButtonItem* _fogHubButton;
+    UIBarButtonItem* _settingsButtonStrong;
     UIBarButtonItem* _upButtonStrong;   // Аутлет _upButton слабый; держим сильную ссылку, пока кнопка убрана с панели
     FHSession* _activeFogHubSession;
     NSUInteger _fogHubSessionToken;
     BOOL _isFogHubHostSession;
+    NSInteger _gamepadHostIndex;
+    NSInteger _gamepadAppIndex;
+    NSMapTable<UIComputerView*, TemporaryHost*>* _hostViewMap;
 #endif
 }
 static NSMutableSet* hostList;
@@ -108,10 +124,10 @@ static NSMutableSet* hostList;
     dispatch_sync(dispatch_get_main_queue(), ^{
         self->_pairCancelledByUser = NO;
         self->_pairDeferredToFogHub = NO;
-        self->_pairAlert = [UIAlertController alertControllerWithTitle:@"Pairing"
-                                                               message:[NSString stringWithFormat:@"Enter the following PIN on the host machine: %@\n\nIf your host PC is running Sunshine, navigate to the Sunshine web UI to enter the PIN.", PIN]
+        self->_pairAlert = [UIAlertController alertControllerWithTitle:@"Сопряжение с ПК"
+                                                               message:[NSString stringWithFormat:@"Введите PIN-код %@ на удалённом ПК или подтвердите бронь в FogHub.", PIN]
                                                         preferredStyle:UIAlertControllerStyleAlert];
-        [self->_pairAlert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
+        [self->_pairAlert addAction:FHMakeAlertAction(@"Отмена", UIAlertActionStyleDestructive, ^(UIAlertAction* action) {
             self->_pairAlert = nil;
             self->_pairCancelledByUser = YES;
             self->_pairDeferredToFogHub = NO;
@@ -119,14 +135,17 @@ static NSMutableSet* hostList;
             [self->_discMan startDiscovery];
             [self hideLoadingFrame: ^{
                 [self showHostSelectionView];
+#if !TARGET_OS_TV
+                if ([FHMoonlightBridge shared].returnToFogHub) [FHMoonlightBridge shared].returnToFogHub();
+#endif
             }];
-        }]];
+        })];
 #if !TARGET_OS_TV
         // Предлагаем бронь по текущему PIN сопряжения; запрос уйдёт только после подтверждения.
         NSInteger fhPcId = [[FHClient shared] pcIdForMoonlightAddress:self->_selectedHost.activeAddress];
         if (fhPcId == 0) fhPcId = [[FHClient shared] pcIdForMoonlightAddress:self->_selectedHost.address];
         if (fhPcId > 0) {
-            [self->_pairAlert addAction:[UIAlertAction actionWithTitle:@"FogHub: забронировать с этим PIN…" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+            [self->_pairAlert addAction:[UIAlertAction fh_actionWithTitle:@"FogHub: забронировать с этим PIN…" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
                 // Сопряжение ждёт в фоне, пока FogHub передаст PIN на ПК. Закрываем диалог, убираем спиннер и открываем FogHub.
                 self->_pairAlert = nil;
                 self->_pairDeferredToFogHub = YES;
@@ -145,11 +164,15 @@ static NSMutableSet* hostList;
 }
 
 - (void)displayPairingFailureDialog:(NSString *)message {
-    UIAlertController* failedDialog = [UIAlertController alertControllerWithTitle:@"Pairing Failed"
+    UIAlertController* failedDialog = [UIAlertController alertControllerWithTitle:@"Ошибка сопряжения"
                                                                           message:message
                                                                    preferredStyle:UIAlertControllerStyleAlert];
     [Utils addHelpOptionToDialog:failedDialog];
-    [failedDialog addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [failedDialog addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, ^(UIAlertAction* action) {
+#if !TARGET_OS_TV
+        if ([FHMoonlightBridge shared].returnToFogHub) [FHMoonlightBridge shared].returnToFogHub();
+#endif
+    })];
     
     [_discMan startDiscovery];
     
@@ -209,7 +232,9 @@ static NSMutableSet* hostList;
 #if !TARGET_OS_TV
     NSMutableArray* items = [NSMutableArray array];
     if (_fogHubButton != nil) [items addObject:_fogHubButton];
-    if (showUpButton && _upButtonStrong != nil) [items addObject:_upButtonStrong];
+    if (showUpButton && _upButtonStrong != nil && [FHMoonlightBridge shared].returnToFogHub == nil) {
+        [items addObject:_upButtonStrong];
+    }
     self.navigationItem.rightBarButtonItems = items;
 #endif
 }
@@ -283,11 +308,15 @@ static NSMutableSet* hostList;
                     return;
                 }
                 
-                UIAlertController* applistAlert = [UIAlertController alertControllerWithTitle:@"Connection Interrupted"
+                UIAlertController* applistAlert = [UIAlertController alertControllerWithTitle:@"Соединение прервано"
                                                                                       message:appListResp.statusMessage
                                                                                preferredStyle:UIAlertControllerStyleAlert];
                 [Utils addHelpOptionToDialog:applistAlert];
-                [applistAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                [applistAlert addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, ^(UIAlertAction* action) {
+#if !TARGET_OS_TV
+                    if ([FHMoonlightBridge shared].returnToFogHub) [FHMoonlightBridge shared].returnToFogHub();
+#endif
+                })];
                 [self hideLoadingFrame: ^{
                     [self showHostSelectionView];
                     [[self activeViewController] presentViewController:applistAlert animated:YES completion:nil];
@@ -410,6 +439,7 @@ static NSMutableSet* hostList;
     _fogHubSessionToken++;
     _activeFogHubSession = nil;
     _isFogHubHostSession = NO;
+    _gamepadAppIndex = 0;
 #endif
     
     [self updateTitle];
@@ -423,6 +453,9 @@ static NSMutableSet* hostList;
 #endif
     [self.view addSubview:hostScrollView];
     [self layoutHostScrollView];
+#if !TARGET_OS_TV
+    [self refreshGamepadFocusHighlight];
+#endif
 }
 
 - (void) receivedAssetForApp:(TemporaryApp*)app {
@@ -436,11 +469,11 @@ static NSMutableSet* hostList;
 }
 
 - (void)displayDnsFailedDialog {
-    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Network Error"
-                                                                   message:@"Failed to resolve host."
+    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Ошибка сети"
+                                                                   message:@"Не удалось определить адрес игрового ПК."
                                                             preferredStyle:UIAlertControllerStyleAlert];
     [Utils addHelpOptionToDialog:alert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [alert addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, nil)];
     [[self activeViewController] presentViewController:alert animated:YES completion:nil];
 }
 
@@ -460,6 +493,7 @@ static NSMutableSet* hostList;
         _fogHubSessionToken++;
         _activeFogHubSession = nil;
         _isFogHubHostSession = NO;
+        _gamepadAppIndex = 0;
     }
 #endif
     _selectedHost = host;
@@ -516,11 +550,10 @@ static NSMutableSet* hostList;
                         return;
                     }
                     
-                    UIAlertController* applistAlert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
+                    UIAlertController* applistAlert = [UIAlertController alertControllerWithTitle:@"Не удалось подключиться"
                                                                             message:serverInfoResp.statusMessage
                                                                                    preferredStyle:UIAlertControllerStyleAlert];
-                    [Utils addHelpOptionToDialog:applistAlert];
-                    [applistAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [applistAlert addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, nil)];
                     
                     // Only display an alert if this was the result of a real
                     // user action, not just passively entering the foreground again
@@ -603,9 +636,9 @@ static NSMutableSet* hostList;
     
     UIAlertController* longClickAlert = [UIAlertController alertControllerWithTitle:host.name message:message preferredStyle:UIAlertControllerStyleActionSheet];
     if (host.state != StateOnline) {
-        [longClickAlert addAction:[UIAlertAction actionWithTitle:@"Wake PC" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+        [longClickAlert addAction:FHMakeAlertAction(@"Wake PC", UIAlertActionStyleDefault, ^(UIAlertAction* action){
             UIAlertController* wolAlert = [UIAlertController alertControllerWithTitle:@"Wake-On-LAN" message:@"" preferredStyle:UIAlertControllerStyleAlert];
-            [wolAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+            [wolAlert addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, nil)];
             if (host.mac == nil || [host.mac isEqualToString:@"00:00:00:00:00:00"]) {
                 wolAlert.message = @"Host MAC unknown, unable to send WOL Packet";
             } else {
@@ -615,23 +648,23 @@ static NSMutableSet* hostList;
                 wolAlert.message = @"Successfully sent wake-up request. It may take a few moments for the PC to wake. If it never wakes up, ensure it's properly configured for Wake-on-LAN.";
             }
             [[self activeViewController] presentViewController:wolAlert animated:YES completion:nil];
-        }]];
+        })];
     }
     else if (host.pairState == PairStatePaired) {
-        [longClickAlert addAction:[UIAlertAction actionWithTitle:@"View All Apps" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+        [longClickAlert addAction:FHMakeAlertAction(@"View All Apps", UIAlertActionStyleDefault, ^(UIAlertAction* action){
             self->_showHiddenApps = YES;
             [self hostClicked:host view:view];
-        }]];
+        })];
         
 #if !TARGET_OS_TV
         if (host.isNvidiaServerSoftware) {
-            [longClickAlert addAction:[UIAlertAction actionWithTitle:@"NVIDIA GameStream End-of-Service" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+            [longClickAlert addAction:[UIAlertAction fh_actionWithTitle:@"NVIDIA GameStream End-of-Service" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
                 [Utils launchUrl:@"https://github.com/moonlight-stream/moonlight-docs/wiki/NVIDIA-GameStream-End-Of-Service-Announcement-FAQ"];
             }]];
         }
 #endif
     }
-    [longClickAlert addAction:[UIAlertAction actionWithTitle:@"Test Network" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+    [longClickAlert addAction:FHMakeAlertAction(@"Test Network", UIAlertActionStyleDefault, ^(UIAlertAction* action) {
         [self showLoadingFrame:^{
             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
                 // Perform the network test on a GCD worker thread. It may take a while.
@@ -653,24 +686,24 @@ static NSMutableSet* hostList;
                         }
                         
                         UIAlertController* netTestAlert = [UIAlertController alertControllerWithTitle:@"Network Test Complete" message:message preferredStyle:UIAlertControllerStyleAlert];
-                        [netTestAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                        [netTestAlert addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, nil)];
                         [[self activeViewController] presentViewController:netTestAlert animated:YES completion:nil];
                     }];
                 });
             });
         }];
-    }]];
+    })];
 #if !TARGET_OS_TV
     if (host.state != StateOnline) {
-        [longClickAlert addAction:[UIAlertAction actionWithTitle:@"NVIDIA GameStream End-of-Service" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+        [longClickAlert addAction:[UIAlertAction fh_actionWithTitle:@"NVIDIA GameStream End-of-Service" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
             [Utils launchUrl:@"https://github.com/moonlight-stream/moonlight-docs/wiki/NVIDIA-GameStream-End-Of-Service-Announcement-FAQ"];
         }]];
-        [longClickAlert addAction:[UIAlertAction actionWithTitle:@"Connection Help" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+        [longClickAlert addAction:[UIAlertAction fh_actionWithTitle:@"Connection Help" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
             [Utils launchUrl:@"https://github.com/moonlight-stream/moonlight-docs/wiki/Troubleshooting"];
         }]];
     }
 #endif
-    [longClickAlert addAction:[UIAlertAction actionWithTitle:@"Remove Host" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action) {
+    [longClickAlert addAction:FHMakeAlertAction(@"Remove Host", UIAlertActionStyleDestructive, ^(UIAlertAction* action) {
         [self->_discMan removeHostFromDiscovery:host];
         DataManager* dataMan = [[DataManager alloc] init];
         [dataMan removeHost:host];
@@ -679,8 +712,8 @@ static NSMutableSet* hostList;
             [self updateAllHosts:[hostList allObjects]];
         }
         
-    }]];
-    [longClickAlert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    })];
+    [longClickAlert addAction:FHMakeAlertAction(@"Cancel", UIAlertActionStyleCancel, nil)];
     
     // these two lines are required for iPad support of UIAlertSheet
     longClickAlert.popoverPresentationController.sourceView = view;
@@ -692,11 +725,11 @@ static NSMutableSet* hostList;
 - (void) addHostClicked {
     Log(LOG_D, @"Clicked add host");
     UIAlertController* alertController = [UIAlertController alertControllerWithTitle:@"Add Host Manually" message:@"If Moonlight doesn't find your local gaming PC automatically,\nenter the IP address of your PC" preferredStyle:UIAlertControllerStyleAlert];
-    [alertController addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-    [alertController addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+    [alertController addAction:FHMakeAlertAction(@"Cancel", UIAlertActionStyleCancel, nil)];
+    [alertController addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, ^(UIAlertAction* action){
         NSString* hostAddress = [((UITextField*)[[alertController textFields] objectAtIndex:0]).text trim];
         [self addHostWithAddress:hostAddress];
-    }]];
+    })];
     [alertController addTextFieldWithConfigurationHandler:nil];
     [[self activeViewController] presentViewController:alertController animated:YES completion:nil];
 }
@@ -723,7 +756,7 @@ static NSMutableSet* hostList;
                     
                     UIAlertController* hostNotFoundAlert = [UIAlertController alertControllerWithTitle:@"Add Host Manually" message:error preferredStyle:UIAlertControllerStyleAlert];
                     [Utils addHelpOptionToDialog:hostNotFoundAlert];
-                    [hostNotFoundAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [hostNotFoundAlert addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, nil)];
                     dispatch_async(dispatch_get_main_queue(), ^{
                         [self hideLoadingFrame:^{
                             [[self activeViewController] presentViewController:hostNotFoundAlert animated:YES completion:nil];
@@ -890,8 +923,7 @@ static NSMutableSet* hostList;
                                           message:message
                                           preferredStyle:UIAlertControllerStyleActionSheet];
     
-    [alertController addAction:[UIAlertAction
-                                actionWithTitle:currentApp == nil ? @"Launch App" : ([app.id isEqualToString:currentApp.id] ? @"Resume App" : @"Resume Running App") style:UIAlertActionStyleDefault handler:^(UIAlertAction* action){
+    [alertController addAction:FHMakeAlertAction(currentApp == nil ? @"Launch App" : ([app.id isEqualToString:currentApp.id] ? @"Resume App" : @"Resume Running App"), UIAlertActionStyleDefault, ^(UIAlertAction* action){
         if (currentApp != nil) {
             Log(LOG_I, @"Resuming application: %@", currentApp.name);
             [self prepareToStreamApp:currentApp];
@@ -902,11 +934,10 @@ static NSMutableSet* hostList;
         }
 
         [self performSegueWithIdentifier:@"createStreamFrame" sender:nil];
-    }]];
+    })];
     
     if (currentApp != nil) {
-        [alertController addAction:[UIAlertAction actionWithTitle:
-                                    [app.id isEqualToString:currentApp.id] ? @"Quit App" : @"Quit Running App and Start" style:UIAlertActionStyleDestructive handler:^(UIAlertAction* action){
+        [alertController addAction:FHMakeAlertAction([app.id isEqualToString:currentApp.id] ? @"Quit App" : @"Quit Running App and Start", UIAlertActionStyleDestructive, ^(UIAlertAction* action){
                                         Log(LOG_I, @"Quitting application: %@", currentApp.name);
                                         [self showLoadingFrame: ^{
                                             dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -936,11 +967,10 @@ static NSMutableSet* hostList;
 
                                                 // If it fails, display an error and stop the current operation
                                                 if (quitResponse.statusCode != 200) {
-                                                    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Quitting App Failed"
-                                                                                                message:@"Failed to quit app. If this app was started by "
-                                                             "another device, you'll need to quit from that device."
+                                                    UIAlertController* alert = [UIAlertController alertControllerWithTitle:@"Не удалось закрыть игру"
+                                                                                                message:@"Не получилось закрыть приложение на удалённом ПК. Если оно запущено с другого устройства, закройте его там."
                                                                                          preferredStyle:UIAlertControllerStyleAlert];
-                                                    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                                                    [alert addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, nil)];
                                                     dispatch_async(dispatch_get_main_queue(), ^{
                                                         [self updateAppsForHost:app.host];
                                                         [self hideLoadingFrame: ^{
@@ -967,22 +997,22 @@ static NSMutableSet* hostList;
                                             });
                                         }];
                                         
-                                    }]];
+                                    })];
     }
 
     if (currentApp == nil || ![app.id isEqualToString:currentApp.id] || app.hidden) {
-        [alertController addAction:[UIAlertAction actionWithTitle:app.hidden ? @"Show App" : @"Hide App"
-                                                            style:app.hidden ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive
-                                                          handler:^(UIAlertAction* action) {
+        [alertController addAction:FHMakeAlertAction(app.hidden ? @"Show App" : @"Hide App",
+                                                       app.hidden ? UIAlertActionStyleDefault : UIAlertActionStyleDestructive,
+                                                       ^(UIAlertAction* action) {
             app.hidden = !app.hidden;
             [self updateAppEntry:app forHost:app.host];
             
             // Don't call updateAppsForHost because that will nuke this
             // app immediately if we're not showing hidden apps.
-        }]];
+        })];
     }
     
-    [alertController addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [alertController addAction:FHMakeAlertAction(@"Cancel", UIAlertActionStyleCancel, nil)];
 
     // these two lines are required for iPad support of UIAlertSheet
     alertController.popoverPresentationController.sourceView = view;
@@ -1128,7 +1158,21 @@ static NSMutableSet* hostList;
 
 #if !TARGET_OS_TV
 - (void)showFogHub {
+    void (^returnBlock)(void) = [FHMoonlightBridge shared].returnToFogHub;
+    if (returnBlock) {
+        returnBlock();
+        return;
+    }
     [FHViewController presentFrom:self];
+}
+
+- (void)openSettingsTapped:(id)sender {
+    void (^openSettings)(void) = [FHMoonlightBridge shared].openMoonlightSettings;
+    if (openSettings) {
+        openSettings();
+        return;
+    }
+    [self.revealViewController revealToggle:sender];
 }
 
 // На iOS 13+ цвет панели задаётся через UINavigationBarAppearance.
@@ -1243,7 +1287,9 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
 }
 
 - (UIView*)fogHubEndSessionCardWithSize:(CGSize)size {
-    UIView* card = [[UIView alloc] initWithFrame:CGRectMake(0, 0, size.width, size.height)];
+    UIButton* card = [UIButton buttonWithType:UIButtonTypeCustom];
+    card.frame = CGRectMake(0, 0, size.width, size.height);
+    card.tag = kFHEndSessionCardTag;
     card.backgroundColor = [UIColor colorWithRed:0.55 green:0.12 blue:0.12 alpha:1.0];
     card.clipsToBounds = YES;
     card.isAccessibilityElement = YES;
@@ -1254,6 +1300,7 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
     UIImageView* icon = [[UIImageView alloc] initWithFrame:CGRectMake((size.width - iconSide) / 2, size.height * 0.2, iconSide, iconSide)];
     icon.contentMode = UIViewContentModeScaleAspectFit;
     icon.tintColor = [UIColor whiteColor];
+    icon.userInteractionEnabled = NO;
     if (@available(iOS 13.0, *)) {
         icon.image = [UIImage systemImageNamed:@"power"];
     }
@@ -1269,15 +1316,15 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
     label.adjustsFontSizeToFitWidth = YES;
     label.minimumScaleFactor = 0.7;
     label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    label.userInteractionEnabled = NO;
     [card addSubview:label];
 
-    UITapGestureRecognizer* tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(fogHubEndSessionCardTapped:)];
-    [card addGestureRecognizer:tap];
+    [card addTarget:self action:@selector(fogHubEndSessionCardTapped:) forControlEvents:UIControlEventPrimaryActionTriggered];
     return card;
 }
 
 // Запрос session/close идёт без автоповтора и только после подтверждения в confirmCloseSession.
-- (void)fogHubEndSessionCardTapped:(UITapGestureRecognizer*)recognizer {
+- (void)fogHubEndSessionCardTapped:(id)sender {
     FHSession* session = _activeFogHubSession;
     if (session == nil) {
         return;
@@ -1291,6 +1338,10 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
         }
         if (strongSelf->_activeFogHubSession != nil && strongSelf->_activeFogHubSession.sessionId == sessionId) {
             [strongSelf showHostSelectionView];
+            void (^returnBlock)(void) = [FHMoonlightBridge shared].returnToFogHub;
+            if (returnBlock) {
+                returnBlock();
+            }
         }
     }];
 }
@@ -1384,6 +1435,10 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
             MainFrameViewController* m2 = weakMain;
             if (m2 == nil) return;
             m2->_openingHostFromFogHub = NO;
+            void (^showBlock)(void) = [FHMoonlightBridge shared].showMoonlight;
+            if (showBlock) {
+                showBlock();
+            }
             if (m2.navigationController.topViewController != m2) [m2.navigationController popToViewController:m2 animated:NO];
             [[FHDiagLog shared] add:@"moonlight" text:[NSString stringWithFormat:@"openHostFromFogHub «%@» (state %d, pair %d, apps %lu)",
                                                        host.name ?: @"?", (int)host.state, (int)host.pairState, (unsigned long)host.appList.count]];
@@ -1400,6 +1455,9 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
 - (void)openHostFromFogHub:(TemporaryHost*)host {
     if (host == nil) return;
     Log(LOG_D, @"Opening FogHub host: %@", host.name);
+    if (_selectedHost != host) {
+        _gamepadAppIndex = 0;
+    }
     _selectedHost = host;
     _isFogHubHostSession = YES;
     [self updateTitle];
@@ -1430,11 +1488,12 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
                         [self hideLoadingFrame:nil];
                         return;
                     }
-                    UIAlertController* errAlert = [UIAlertController alertControllerWithTitle:@"Connection Failed"
+                    UIAlertController* errAlert = [UIAlertController alertControllerWithTitle:@"Не удалось подключиться"
                                                                                       message:serverInfoResp.statusMessage
                                                                                preferredStyle:UIAlertControllerStyleAlert];
-                    [Utils addHelpOptionToDialog:errAlert];
-                    [errAlert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+                    [errAlert addAction:[UIAlertAction fh_actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction* action) {
+                        if ([FHMoonlightBridge shared].returnToFogHub) [FHMoonlightBridge shared].returnToFogHub();
+                    }]];
                     [self hideLoadingFrame:^{
                         [self showHostSelectionView];
                         [[self activeViewController] presentViewController:errAlert animated:YES completion:nil];
@@ -1469,16 +1528,34 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
     [super viewDidLoad];
         
 #if !TARGET_OS_TV
-    // Set the side bar button action. When it's tapped, it'll show the sidebar.
-    [_settingsButton setTarget:self.revealViewController];
-    [_settingsButton setAction:@selector(revealToggle:)];
-    
-    // Set the host name button action. When it's tapped, it'll show the host selection view.
-    _upButtonStrong = _upButton;
-    [_upButtonStrong setTarget:self];
-    [_upButtonStrong setAction:@selector(showHostSelectionView)];
-    
-    _fogHubButton = [[UIBarButtonItem alloc] initWithTitle:@"FogHub" style:UIBarButtonItemStylePlain target:self action:@selector(showFogHub)];
+    _hostViewMap = [NSMapTable weakToStrongObjectsMapTable];
+
+    UIBarButtonItem* settingsItem = [FHGamepadGlyphView barButtonItemWithTitle:@"Настройки"
+                                                                   systemImage:nil
+                                                                 gamepadAction:FHGamepadActionRefresh
+                                                                        target:self
+                                                                      selector:@selector(openSettingsTapped:)];
+    settingsItem.accessibilityLabel = @"Настройки стрима";
+    _settingsButtonStrong = settingsItem;
+    self.navigationItem.leftBarButtonItem = settingsItem;
+    _settingsButton = settingsItem;
+    if (self.revealViewController != nil) {
+        self.revealViewController.panGestureRecognizer.enabled = NO;
+    }
+
+    UIBarButtonItem* upItem = [FHGamepadGlyphView barButtonItemWithTitle:@"Select New Host"
+                                                             systemImage:nil
+                                                           gamepadAction:FHGamepadActionBack
+                                                                  target:self
+                                                                selector:@selector(showHostSelectionView)];
+    _upButtonStrong = upItem;
+    _upButton = upItem;
+
+    _fogHubButton = [FHGamepadGlyphView barButtonItemWithTitle:@"FogHub"
+                                                   systemImage:nil
+                                                 gamepadAction:FHGamepadActionMenu
+                                                        target:self
+                                                      selector:@selector(showFogHub)];
     _fogHubButton.accessibilityLabel = @"FogHub: облачные ПК";
     [self disableUpButton];
     [self setUpFogHubBridge];
@@ -1490,8 +1567,14 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
             MainFrameViewController* s = weakMain;
             if (s == nil) return;
             if (s.presentedViewController != nil) {
-                [s dismissViewControllerAnimated:YES completion:^{ [s addHostWithAddress:address]; }];
+                [s dismissViewControllerAnimated:YES completion:^{
+                    void (^showBlock)(void) = [FHMoonlightBridge shared].showMoonlight;
+                    if (showBlock) showBlock();
+                    [s addHostWithAddress:address];
+                }];
             } else {
+                void (^showBlock)(void) = [FHMoonlightBridge shared].showMoonlight;
+                if (showBlock) showBlock();
                 [s addHostWithAddress:address];
             }
         };
@@ -1701,6 +1784,13 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
                                              selector: @selector(handleEnterBackground)
                                                  name: UIApplicationWillResignActiveNotification
                                                object: nil];
+#if !TARGET_OS_TV
+    [[NSNotificationCenter defaultCenter] addObserver: self
+                                             selector: @selector(fh_gamepadStateDidChange)
+                                                 name: FHGamepadServiceStateDidChangeNotification
+                                               object: nil];
+    [self refreshGamepadFocusHighlight];
+#endif
 }
 
 - (void)viewWillAppear:(BOOL)animated
@@ -1808,6 +1898,9 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
 - (void)updateHosts {
     Log(LOG_I, @"Updating hosts...");
     [[hostScrollView subviews] makeObjectsPerformSelector:@selector(removeFromSuperview)];
+#if !TARGET_OS_TV
+    [_hostViewMap removeAllObjects];
+#endif
     UIComputerView* addComp = [[UIComputerView alloc] initForAddWithCallback:self];
     UIComputerView* compView;
     float prevEdge = -1;
@@ -1819,6 +1912,9 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
             compView.center = CGPointMake([self getCompViewX:compView addComp:addComp prevEdge:prevEdge], hostScrollView.frame.size.height / 2);
             prevEdge = compView.frame.origin.x + compView.frame.size.width;
             [hostScrollView addSubview:compView];
+#if !TARGET_OS_TV
+            [_hostViewMap setObject:comp forKey:compView];
+#endif
             
             // Start jobs to decode the box art in advance
             for (TemporaryApp* app in comp.appList) {
@@ -1840,6 +1936,9 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
     
     [hostScrollView addSubview:addComp];
     [hostScrollView setContentSize:CGSizeMake(prevEdge + addComp.frame.size.width, hostScrollView.frame.size.height)];
+#if !TARGET_OS_TV
+    [self refreshGamepadFocusHighlight];
+#endif
 }
 
 - (float) getCompViewX:(UIComputerView*)comp addComp:(UIComputerView*)addComp prevEdge:(float)prevEdge {
@@ -1950,6 +2049,9 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
     
     [hostScrollView removeFromSuperview];
     [self.collectionView reloadData];
+#if !TARGET_OS_TV
+    [self refreshGamepadFocusHighlight];
+#endif
 }
 
 - (UICollectionViewCell *)collectionView:(UICollectionView *)collectionView cellForItemAtIndexPath:(NSIndexPath *)indexPath {
@@ -1958,7 +2060,8 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
 #if !TARGET_OS_TV
     if ([self showsFogHubEndSessionCard] && indexPath.row == 0) {
         [cell.subviews.firstObject removeFromSuperview]; // Remove a view that was previously added
-        [cell addSubview:[self fogHubEndSessionCardWithSize:cell.bounds.size]];
+        UIView* card = [self fogHubEndSessionCardWithSize:cell.bounds.size];
+        [cell addSubview:card];
         UIBezierPath *cardShadowPath = [UIBezierPath bezierPathWithRect:cell.bounds];
         cell.layer.masksToBounds = NO;
         cell.layer.shadowColor = [UIColor blackColor].CGColor;
@@ -1968,6 +2071,8 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
         cell.layer.borderWidth = 1;
         cell.layer.borderColor = [[UIColor colorWithRed:0 green:0 blue:0 alpha:0.3f] CGColor];
         cell.exclusiveTouch = YES;
+        BOOL shouldHighlight = [self shouldShowGamepadFocus] && (_selectedHost != nil) && (indexPath.row == _gamepadAppIndex);
+        [FHGamepadService applyFocusHighlight:shouldHighlight toView:card cornerRadius:12.0];
         return cell;
     }
     NSInteger appIndex = indexPath.row - ([self showsFogHubEndSessionCard] ? 1 : 0);
@@ -1998,6 +2103,8 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
     cell.layer.borderWidth = 1;
     cell.layer.borderColor = [[UIColor colorWithRed:0 green:0 blue:0 alpha:0.3f] CGColor];
     cell.exclusiveTouch = YES;
+    BOOL shouldHighlight = [self shouldShowGamepadFocus] && (_selectedHost != nil) && (indexPath.row == _gamepadAppIndex);
+    [FHGamepadService applyFocusHighlight:shouldHighlight toView:appView cornerRadius:12.0];
 #endif
 
     return cell;
@@ -2043,14 +2150,43 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
 }
 #endif
 
+- (void) setNavigationButtonsEnabled:(BOOL)enabled {
+    void (^applyItem)(UIBarButtonItem*) = ^(UIBarButtonItem* item) {
+        if (item == nil) return;
+        item.enabled = enabled;
+        if ([item.customView isKindOfClass:[UIControl class]]) {
+            ((UIControl*)item.customView).enabled = enabled;
+            item.customView.alpha = enabled ? 1.0 : 0.45;
+        }
+    };
+    for (UIBarButtonItem* item in self.navigationItem.rightBarButtonItems) {
+        applyItem(item);
+    }
+    for (UIBarButtonItem* item in self.navigationItem.leftBarButtonItems) {
+        applyItem(item);
+    }
+    UINavigationItem* topItem = self.navigationController.navigationBar.topItem;
+    if (topItem != nil && topItem != self.navigationItem) {
+        for (UIBarButtonItem* item in topItem.rightBarButtonItems) {
+            applyItem(item);
+        }
+        for (UIBarButtonItem* item in topItem.leftBarButtonItems) {
+            applyItem(item);
+        }
+    }
+#if !TARGET_OS_TV
+    applyItem(_fogHubButton);
+    applyItem(_upButtonStrong);
+    applyItem(_settingsButtonStrong);
+#endif
+}
+
 - (void) disableNavigation {
-    self.navigationController.navigationBar.topItem.rightBarButtonItem.enabled = NO;
-    self.navigationController.navigationBar.topItem.leftBarButtonItem.enabled = NO;
+    [self setNavigationButtonsEnabled:NO];
 }
 
 - (void) enableNavigation {
-    self.navigationController.navigationBar.topItem.rightBarButtonItem.enabled = YES;
-    self.navigationController.navigationBar.topItem.leftBarButtonItem.enabled = YES;
+    [self setNavigationButtonsEnabled:YES];
 }
 
 #if TARGET_OS_TV
@@ -2062,11 +2198,272 @@ static BOOL FHIsDesktopApp(TemporaryApp* app) {
 - (void)didUpdateFocusInContext:(UIFocusUpdateContext *)context withAnimationCoordinator:(UIFocusAnimationCoordinator *)coordinator {
     
 #if !TARGET_OS_TV
-    if (context.nextFocusedView != nil) {
-        [context.nextFocusedView setAlpha:0.8];
+    if (context.previouslyFocusedView != nil) {
+        [FHGamepadService applyFocusHighlight:NO toView:context.previouslyFocusedView cornerRadius:0.0];
     }
-    [context.previouslyFocusedView setAlpha:1.0];
+    if ([FHGamepadService shared].isConnected && context.nextFocusedView != nil) {
+        [FHGamepadService applyFocusHighlight:YES toView:context.nextFocusedView cornerRadius:12.0];
+    }
 #endif
 }
+
+#if !TARGET_OS_TV
+#pragma mark - Навигация геймпадом
+
+- (BOOL)shouldShowGamepadFocus {
+    if (![FHGamepadService shared].isConnected) {
+        return NO;
+    }
+    if (self.revealViewController != nil && self.revealViewController.frontViewPosition != FrontViewPositionLeft) {
+        return NO;
+    }
+    return YES;
+}
+
+- (NSArray<UIComputerView*>*)visibleHostViews {
+    NSMutableArray<UIComputerView*>* views = [NSMutableArray array];
+    for (UIView* sub in hostScrollView.subviews) {
+        if ([sub isKindOfClass:[UIComputerView class]] && !sub.hidden && sub.alpha > 0.01) {
+            [views addObject:(UIComputerView*)sub];
+        }
+    }
+    [views sortUsingComparator:^NSComparisonResult(UIComputerView* a, UIComputerView* b) {
+        if (a.frame.origin.x < b.frame.origin.x) return NSOrderedAscending;
+        if (a.frame.origin.x > b.frame.origin.x) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    return views;
+}
+
+- (nullable UIView*)focusTargetViewForCollectionCell:(UICollectionViewCell*)cell {
+    for (UIView* sub in cell.subviews) {
+        if ([sub isKindOfClass:[UIAppView class]] || sub.tag == kFHEndSessionCardTag) {
+            return sub;
+        }
+    }
+    return nil;
+}
+
+- (void)refreshGamepadFocusHighlight {
+    BOOL active = [self shouldShowGamepadFocus];
+
+    NSArray<UIComputerView*>* hostViews = [self visibleHostViews];
+    if (hostViews.count > 0) {
+        if (_gamepadHostIndex < 0 || _gamepadHostIndex >= (NSInteger)hostViews.count) {
+            _gamepadHostIndex = MAX(0, MIN((NSInteger)hostViews.count - 1, _gamepadHostIndex));
+        }
+        BOOL highlightHost = active && (_selectedHost == nil);
+        for (NSInteger i = 0; i < (NSInteger)hostViews.count; i++) {
+            [FHGamepadService applyFocusHighlight:(highlightHost && i == _gamepadHostIndex)
+                                           toView:hostViews[(NSUInteger)i]
+                                     cornerRadius:12.0];
+        }
+    }
+
+    NSInteger totalItems = [self collectionView:self.collectionView numberOfItemsInSection:0];
+    if (totalItems > 0) {
+        _gamepadAppIndex = MAX(0, MIN(totalItems - 1, _gamepadAppIndex));
+    } else {
+        _gamepadAppIndex = 0;
+    }
+    BOOL highlightApp = active && (_selectedHost != nil) && (totalItems > 0);
+    for (UICollectionViewCell* cell in self.collectionView.visibleCells) {
+        UIView* target = [self focusTargetViewForCollectionCell:cell];
+        if (target == nil) continue;
+        NSIndexPath* ip = [self.collectionView indexPathForCell:cell];
+        BOOL focused = highlightApp && (ip != nil) && (ip.row == _gamepadAppIndex);
+        [FHGamepadService applyFocusHighlight:focused toView:target cornerRadius:12.0];
+    }
+}
+
+- (NSInteger)gamepadGridColumnCountForTotalItems:(NSInteger)totalItems {
+    if (totalItems <= 1) {
+        return 1;
+    }
+    [self.collectionView layoutIfNeeded];
+    UICollectionViewLayout* layout = self.collectionView.collectionViewLayout;
+    UICollectionViewLayoutAttributes* first = [layout layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:0 inSection:0]];
+    if (first != nil) {
+        CGFloat firstY = CGRectGetMidY(first.frame);
+        NSInteger cols = 1;
+        NSInteger limit = MIN(totalItems, 32);
+        for (NSInteger i = 1; i < limit; i++) {
+            UICollectionViewLayoutAttributes* attr = [layout layoutAttributesForItemAtIndexPath:[NSIndexPath indexPathForItem:i inSection:0]];
+            if (attr == nil || fabs(CGRectGetMidY(attr.frame) - firstY) > 4.0) {
+                break;
+            }
+            cols++;
+        }
+        if (cols >= 1) {
+            return cols;
+        }
+    }
+    if ([layout isKindOfClass:[UICollectionViewFlowLayout class]]) {
+        UICollectionViewFlowLayout* flow = (UICollectionViewFlowLayout*)layout;
+        CGFloat avail = self.collectionView.bounds.size.width - flow.sectionInset.left - flow.sectionInset.right;
+        CGFloat step = flow.itemSize.width + flow.minimumInteritemSpacing;
+        if (step > 0.0) {
+            return MAX(1, (NSInteger)floor((avail + flow.minimumInteritemSpacing) / step));
+        }
+    }
+    return 1;
+}
+
+- (void)fh_gamepadStateDidChange {
+    [self refreshGamepadFocusHighlight];
+}
+
+- (BOOL)fh_handleGamepadDirection:(FHGamepadDirection)direction {
+    if ([_loadingFrame isShown]) {
+        return NO;
+    }
+
+    if (_selectedHost == nil) {
+        NSArray<UIComputerView*>* hostViews = [self visibleHostViews];
+        if (hostViews.count == 0) {
+            return NO;
+        }
+        NSInteger count = (NSInteger)hostViews.count;
+        NSInteger next = MAX(0, MIN(count - 1, _gamepadHostIndex));
+        if (direction == FHGamepadDirectionLeft || direction == FHGamepadDirectionUp) {
+            next = MAX(0, next - 1);
+        } else {
+            next = MIN(count - 1, next + 1);
+        }
+        _gamepadHostIndex = next;
+        [self refreshGamepadFocusHighlight];
+        UIComputerView* focused = hostViews[(NSUInteger)next];
+        [hostScrollView scrollRectToVisible:CGRectInset(focused.frame, -16.0, 0.0) animated:YES];
+        return YES;
+    }
+
+    NSInteger totalItems = [self collectionView:self.collectionView numberOfItemsInSection:0];
+    if (totalItems <= 0) {
+        return NO;
+    }
+
+    NSInteger cols = [self gamepadGridColumnCountForTotalItems:totalItems];
+    NSInteger current = MAX(0, MIN(totalItems - 1, _gamepadAppIndex));
+    NSInteger next = current;
+
+    switch (direction) {
+        case FHGamepadDirectionLeft:
+            if (current > 0) next = current - 1;
+            break;
+        case FHGamepadDirectionRight:
+            if (current + 1 < totalItems) next = current + 1;
+            break;
+        case FHGamepadDirectionUp:
+            if (current - cols >= 0) next = current - cols;
+            break;
+        case FHGamepadDirectionDown:
+            if (current + cols < totalItems) {
+                next = current + cols;
+            } else if ((current / cols) < ((totalItems - 1) / cols)) {
+                next = totalItems - 1;
+            }
+            break;
+    }
+
+    _gamepadAppIndex = next;
+    NSIndexPath* targetIP = [NSIndexPath indexPathForItem:next inSection:0];
+    [self.collectionView scrollToItemAtIndexPath:targetIP atScrollPosition:UICollectionViewScrollPositionNone animated:YES];
+    [self refreshGamepadFocusHighlight];
+    return YES;
+}
+
+- (nullable UIView*)sourceViewForAppIndex:(NSInteger)itemIndex {
+    NSIndexPath* ip = [NSIndexPath indexPathForItem:itemIndex inSection:0];
+    UICollectionViewCell* cell = [self.collectionView cellForItemAtIndexPath:ip];
+    if (cell == nil) {
+        [self.collectionView scrollToItemAtIndexPath:ip atScrollPosition:UICollectionViewScrollPositionNone animated:NO];
+        [self.collectionView layoutIfNeeded];
+        cell = [self.collectionView cellForItemAtIndexPath:ip];
+    }
+    UIView* target = (cell != nil) ? [self focusTargetViewForCollectionCell:cell] : nil;
+    return target ?: cell ?: self.collectionView;
+}
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if ([_loadingFrame isShown]) {
+        return NO;
+    }
+
+    if (action == FHGamepadActionRefresh) {
+        [self openSettingsTapped:nil];
+        return YES;
+    }
+    if (action == FHGamepadActionMenu) {
+        [self showFogHub];
+        return YES;
+    }
+    if (action == FHGamepadActionBack) {
+        if (_selectedHost != nil) {
+            [self showHostSelectionView];
+            if ([FHMoonlightBridge shared].returnToFogHub != nil) {
+                [self showFogHub];
+            }
+            return YES;
+        }
+        return NO;
+    }
+
+    if (_selectedHost == nil) {
+        NSArray<UIComputerView*>* hostViews = [self visibleHostViews];
+        if (hostViews.count == 0) {
+            return NO;
+        }
+        NSInteger idx = MAX(0, MIN((NSInteger)hostViews.count - 1, _gamepadHostIndex));
+        UIComputerView* focused = hostViews[(NSUInteger)idx];
+        if (action == FHGamepadActionConfirm) {
+            [focused sendActionsForControlEvents:UIControlEventPrimaryActionTriggered];
+            return YES;
+        }
+        if (action == FHGamepadActionSecondary) {
+            TemporaryHost* host = [_hostViewMap objectForKey:focused];
+            if (host != nil) {
+                [self hostLongClicked:host view:focused];
+            }
+            return YES;
+        }
+        return NO;
+    }
+
+    NSInteger totalItems = [self collectionView:self.collectionView numberOfItemsInSection:0];
+    if (totalItems <= 0) {
+        return NO;
+    }
+    NSInteger idx = MAX(0, MIN(totalItems - 1, _gamepadAppIndex));
+    BOOL hasEndCard = [self showsFogHubEndSessionCard];
+
+    if (hasEndCard && idx == 0) {
+        if (action == FHGamepadActionConfirm) {
+            [self fogHubEndSessionCardTapped:nil];
+            return YES;
+        }
+        if (action == FHGamepadActionSecondary) {
+            return YES;
+        }
+        return NO;
+    }
+
+    NSInteger appIdx = idx - (hasEndCard ? 1 : 0);
+    if (appIdx < 0 || appIdx >= (NSInteger)_sortedAppList.count) {
+        return NO;
+    }
+    TemporaryApp* app = _sortedAppList[(NSUInteger)appIdx];
+    UIView* sourceView = [self sourceViewForAppIndex:idx];
+
+    if (action == FHGamepadActionConfirm) {
+        [self appClicked:app view:sourceView];
+        return YES;
+    }
+    if (action == FHGamepadActionSecondary) {
+        [self appLongClicked:app view:sourceView];
+        return YES;
+    }
+    return NO;
+}
+#endif
 
 @end

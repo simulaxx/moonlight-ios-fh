@@ -16,6 +16,14 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <AVFoundation/AVFoundation.h>
 
+static inline UIAlertAction* FHMakeAlertAction(NSString* title, UIAlertActionStyle style, void (^handler)(UIAlertAction*)) {
+#if !TARGET_OS_TV
+    return [UIAlertAction fh_actionWithTitle:title style:style handler:handler];
+#else
+    return [UIAlertAction actionWithTitle:title style:style handler:handler];
+#endif
+}
+
 @interface SettingsViewController () <UIScrollViewDelegate>
 @end
 
@@ -30,6 +38,12 @@
     UILabel *_resTitleLabel;
     UILabel *_resValueLabel;
     CGFloat _lastLaidOutWidth;
+#if !TARGET_OS_TV
+    UIStackView *_headerTabHintStack;
+    FHGamepadGlyphView *_prevTabGlyph;
+    FHGamepadGlyphView *_nextTabGlyph;
+    NSInteger _gamepadFocusIndex;
+#endif
 }
 
 @dynamic overrideUserInterfaceStyle;
@@ -177,7 +191,24 @@ CGSize resolutionTable[RESOLUTION_TABLE_SIZE];
                                                    closeW,
                                                    closeH));
 
-    CGFloat titleW = MAX(60.0, contentWidth - closeW - 10.0);
+    CGFloat hintReserved = 0.0;
+#if !TARGET_OS_TV
+    if (_headerTabHintStack != nil && [FHGamepadService shared].isConnected) {
+        CGSize hintSize = [_headerTabHintStack systemLayoutSizeFittingSize:UILayoutFittingCompressedSize];
+        CGFloat hintW = ceil(hintSize.width);
+        CGFloat hintH = MAX(20.0, ceil(hintSize.height));
+        _headerTabHintStack.hidden = NO;
+        _headerTabHintStack.frame = CGRectIntegral(CGRectMake(CGRectGetMinX(_closeButton.frame) - 8.0 - hintW,
+                                                              safeTop + (barBodyHeight - hintH) / 2.0,
+                                                              hintW,
+                                                              hintH));
+        hintReserved = hintW + 8.0;
+    } else {
+        _headerTabHintStack.hidden = YES;
+    }
+#endif
+
+    CGFloat titleW = MAX(60.0, contentWidth - closeW - hintReserved - 10.0);
     _headerTitleLabel.frame = CGRectIntegral(CGRectMake(leftInset,
                                                         safeTop,
                                                         titleW,
@@ -331,13 +362,34 @@ BOOL isCustomResolution(CGSize res) {
     _closeButton = [UIButton buttonWithConfiguration:closeCfg primaryAction:nil];
     _closeButton.accessibilityLabel = @"Закрыть настройки";
     [_closeButton addTarget:self action:@selector(closeSettingsTapped) forControlEvents:UIControlEventTouchUpInside];
+#if !TARGET_OS_TV
+    [FHGamepadGlyphView attachGlyph:FHGamepadActionBack toButton:_closeButton];
+#endif
     [_headerView addSubview:_closeButton];
+
+#if !TARGET_OS_TV
+    _prevTabGlyph = [[FHGamepadGlyphView alloc] initWithAction:FHGamepadActionPrevTab pointSize:14.0];
+    _nextTabGlyph = [[FHGamepadGlyphView alloc] initWithAction:FHGamepadActionNextTab pointSize:14.0];
+    _headerTabHintStack = [[UIStackView alloc] initWithArrangedSubviews:@[_prevTabGlyph, _nextTabGlyph]];
+    _headerTabHintStack.axis = UILayoutConstraintAxisHorizontal;
+    _headerTabHintStack.alignment = UIStackViewAlignmentCenter;
+    _headerTabHintStack.spacing = 4.0;
+    _headerTabHintStack.userInteractionEnabled = NO;
+    [_headerView addSubview:_headerTabHintStack];
+#endif
 
     _headerSeparator = [[UIView alloc] initWithFrame:CGRectZero];
     _headerSeparator.backgroundColor = [UIColor separatorColor];
     [_headerView addSubview:_headerSeparator];
 
     [self.scrollView addSubview:_headerView];
+#if !TARGET_OS_TV
+    _gamepadFocusIndex = 0;
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(fh_gamepadStateDidChange)
+                                                 name:FHGamepadServiceStateDidChangeNotification
+                                               object:nil];
+#endif
     
     DataManager* dataMan = [[DataManager alloc] init];
     TemporarySettings* currentSettings = [dataMan getSettings];
@@ -604,7 +656,7 @@ BOOL isCustomResolution(CGSize res) {
         }
     }];
 
-    [alertController addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+    [alertController addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, ^(UIAlertAction *action) {
         NSArray * textfields = alertController.textFields;
         UITextField *widthField = textfields[0];
         UITextField *heightField = textfields[1];
@@ -640,14 +692,14 @@ BOOL isCustomResolution(CGSize res) {
         self->_lastSelectedResolutionIndex = [self.resolutionSelector selectedSegmentIndex];
         
         UIAlertController *alertController = [UIAlertController alertControllerWithTitle:@"Custom Resolution Selected" message: @"Custom resolutions are not officially supported by GeForce Experience, so it will not set your host display resolution. You will need to set it manually while in game.\n\nResolutions that are not supported by your client or host PC may cause streaming errors." preferredStyle:UIAlertControllerStyleAlert];
-        [alertController addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [alertController addAction:FHMakeAlertAction(@"OK", UIAlertActionStyleDefault, nil)];
         [self presentViewController:alertController animated:YES completion:nil];
-    }]];
+    })];
 
-    [alertController addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+    [alertController addAction:FHMakeAlertAction(@"Cancel", UIAlertActionStyleCancel, ^(UIAlertAction *action) {
         // Restore the previous selection
         [self.resolutionSelector setSelectedSegmentIndex:self->_lastSelectedResolutionIndex];
-    }]];
+    })];
 
     [self presentViewController:alertController animated:YES completion:nil];
 }
@@ -801,5 +853,190 @@ BOOL isCustomResolution(CGSize res) {
 - (void)prepareForSegue:(UIStoryboardSegue *)segue sender:(id)sender {
 }
 
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+#if !TARGET_OS_TV
+    [self fh_gamepadStateDidChange];
+#endif
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [self saveSettings];
+}
+
+#if !TARGET_OS_TV
+#pragma mark - Навигация геймпадом
+
+- (NSArray<UIView *> *)gamepadFocusableControls {
+    NSMutableArray<UIView *> *controls = [NSMutableArray array];
+    for (UIView *view in _orderedSettingsViews) {
+        if (view.hidden || view.alpha <= 0.01) {
+            continue;
+        }
+        if ([view isKindOfClass:[UISegmentedControl class]] ||
+            [view isKindOfClass:[UISlider class]] ||
+            view == self.resolutionDisplayView) {
+            [controls addObject:view];
+        }
+    }
+    return controls;
+}
+
+- (BOOL)shouldShowGamepadFocus {
+    if (![FHGamepadService shared].isConnected) {
+        return NO;
+    }
+    SWRevealViewController *reveal = self.revealViewController;
+    if (reveal != nil) {
+        return (reveal.frontViewPosition == FrontViewPositionRight ||
+                reveal.frontViewPosition == FrontViewPositionRightMost);
+    }
+    return self.isViewLoaded && self.view.window != nil;
+}
+
+- (void)refreshGamepadFocusHighlight {
+    NSArray<UIView *> *controls = [self gamepadFocusableControls];
+    if (controls.count == 0) {
+        return;
+    }
+    _gamepadFocusIndex = MAX(0, MIN((NSInteger)controls.count - 1, _gamepadFocusIndex));
+    BOOL active = [self shouldShowGamepadFocus];
+    for (NSInteger i = 0; i < (NSInteger)controls.count; i++) {
+        [FHGamepadService applyFocusHighlight:(active && i == _gamepadFocusIndex)
+                                       toView:controls[(NSUInteger)i]
+                                 cornerRadius:8.0];
+    }
+}
+
+- (void)scrollToControl:(UIView *)ctrl animated:(BOOL)animated {
+    if (ctrl == nil) {
+        return;
+    }
+    CGFloat safeTop = 0.0;
+    CGFloat safeBottom = 0.0;
+    if (@available(iOS 11.0, *)) {
+        safeTop = self.view.safeAreaInsets.top;
+        safeBottom = self.view.safeAreaInsets.bottom;
+    }
+    // Центрируем элемент ниже закреплённой шапки _headerView.
+    CGFloat headerHeight = safeTop + 46.0;
+    CGFloat visibleHeight = MAX(60.0, self.scrollView.bounds.size.height - headerHeight - safeBottom);
+    CGFloat targetY = CGRectGetMidY(ctrl.frame) - headerHeight - visibleHeight * 0.5;
+    CGFloat maxY = MAX(0.0, self.scrollView.contentSize.height - self.scrollView.bounds.size.height);
+    targetY = MAX(0.0, MIN(maxY, targetY));
+    [self.scrollView setContentOffset:CGPointMake(self.scrollView.contentOffset.x, targetY) animated:animated];
+}
+
+- (void)stepSegmentedControl:(UISegmentedControl *)seg delta:(NSInteger)delta wrap:(BOOL)wrap {
+    if (!seg.enabled || seg.numberOfSegments <= 0) {
+        return;
+    }
+    NSInteger count = (NSInteger)seg.numberOfSegments;
+    NSInteger current = seg.selectedSegmentIndex;
+    if (current < 0 || current >= count) {
+        current = 0;
+    }
+
+    NSInteger candidate = current;
+    for (NSInteger step = 0; step < count; step++) {
+        candidate += delta;
+        if (wrap) {
+            candidate = (candidate % count + count) % count;
+        } else if (candidate < 0 || candidate >= count) {
+            return;
+        }
+        if ([seg isEnabledForSegmentAtIndex:(NSUInteger)candidate]) {
+            if (candidate != seg.selectedSegmentIndex) {
+                seg.selectedSegmentIndex = candidate;
+                [seg sendActionsForControlEvents:UIControlEventValueChanged];
+            }
+            return;
+        }
+    }
+}
+
+- (void)stepControl:(UIView *)ctrl delta:(NSInteger)delta wrap:(BOOL)wrap {
+    if ([ctrl isKindOfClass:[UISegmentedControl class]]) {
+        [self stepSegmentedControl:(UISegmentedControl *)ctrl delta:delta wrap:wrap];
+    } else if (ctrl == self.bitrateSlider && self.bitrateSlider.enabled) {
+        NSInteger minVal = (NSInteger)llroundf(self.bitrateSlider.minimumValue);
+        NSInteger maxVal = (NSInteger)llroundf(self.bitrateSlider.maximumValue);
+        NSInteger curVal = (NSInteger)llroundf(self.bitrateSlider.value);
+        NSInteger nextVal = MAX(minVal, MIN(maxVal, curVal + delta));
+        if (nextVal != curVal) {
+            self.bitrateSlider.value = (float)nextVal;
+            [self.bitrateSlider sendActionsForControlEvents:UIControlEventValueChanged];
+        }
+    }
+}
+
+- (void)fh_gamepadStateDidChange {
+    [self refreshGamepadFocusHighlight];
+    [self.view setNeedsLayout];
+}
+
+- (BOOL)fh_handleGamepadDirection:(FHGamepadDirection)direction {
+    NSArray<UIView *> *controls = [self gamepadFocusableControls];
+    if (controls.count == 0) {
+        return NO;
+    }
+    _gamepadFocusIndex = MAX(0, MIN((NSInteger)controls.count - 1, _gamepadFocusIndex));
+
+    if (direction == FHGamepadDirectionUp || direction == FHGamepadDirectionDown) {
+        NSInteger next = (direction == FHGamepadDirectionUp)
+            ? MAX(0, _gamepadFocusIndex - 1)
+            : MIN((NSInteger)controls.count - 1, _gamepadFocusIndex + 1);
+        _gamepadFocusIndex = next;
+        [self refreshGamepadFocusHighlight];
+        [self scrollToControl:controls[(NSUInteger)next] animated:YES];
+        return YES;
+    }
+
+    UIView *focused = controls[(NSUInteger)_gamepadFocusIndex];
+    NSInteger delta = (direction == FHGamepadDirectionLeft) ? -1 : 1;
+    [self stepControl:focused delta:delta wrap:NO];
+    return YES;
+}
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionBack || action == FHGamepadActionMenu) {
+        [self closeSettingsTapped];
+        return YES;
+    }
+
+    NSArray<UIView *> *controls = [self gamepadFocusableControls];
+    if (controls.count == 0) {
+        return NO;
+    }
+    _gamepadFocusIndex = MAX(0, MIN((NSInteger)controls.count - 1, _gamepadFocusIndex));
+    UIView *focused = controls[(NSUInteger)_gamepadFocusIndex];
+
+    if (action == FHGamepadActionPrevTab) {
+        [self stepControl:focused delta:-1 wrap:NO];
+        return YES;
+    }
+    if (action == FHGamepadActionNextTab) {
+        [self stepControl:focused delta:1 wrap:NO];
+        return YES;
+    }
+    if (action == FHGamepadActionConfirm) {
+        if ([focused isKindOfClass:[UISegmentedControl class]]) {
+            [self stepSegmentedControl:(UISegmentedControl *)focused delta:1 wrap:YES];
+            return YES;
+        }
+        if (focused == self.resolutionDisplayView) {
+            [self resolutionDisplayViewTapped:nil];
+            return YES;
+        }
+        return YES;
+    }
+    return NO;
+}
+#endif
 
 @end

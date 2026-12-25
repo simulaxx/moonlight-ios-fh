@@ -13,6 +13,519 @@
 #import "FHBookingConfirmViewController.h"
 #import "FHSessionsViewController.h"
 #import "FHAutoPair.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
+
+@interface FHLoginSheetViewController : UITableViewController <UITextFieldDelegate, UIAdaptivePresentationControllerDelegate, FHGamepadNavigable>
+@property (nonatomic, copy, nullable) void (^onComplete)(BOOL ok);
+@property (nonatomic, strong) UITextField *loginField;
+@property (nonatomic, strong) UITextField *passwordField;
+@property (nonatomic, strong) UIButton *eyeButton;
+@property (nonatomic, copy, nullable) NSString *errorText;
+@property (nonatomic) BOOL submitting;
+@property (nonatomic) BOOL finished;
+@end
+
+@implementation FHLoginSheetViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Вход в FogHub";
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemCancel
+                                                                              gamepadAction:FHGamepadActionBack
+                                                                                     target:self
+                                                                                   selector:@selector(cancelTapped)];
+    self.navigationController.presentationController.delegate = self;
+
+    self.loginField = [UITextField new];
+    self.loginField.placeholder = @"Логин от foghub.ru";
+    self.loginField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.loginField.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.loginField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.loginField.textContentType = UITextContentTypeUsername;
+    self.loginField.returnKeyType = UIReturnKeyNext;
+    self.loginField.delegate = self;
+    self.loginField.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.passwordField = [UITextField new];
+    self.passwordField.placeholder = @"Пароль";
+    self.passwordField.secureTextEntry = YES;
+    self.passwordField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.passwordField.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.passwordField.textContentType = UITextContentTypePassword;
+    self.passwordField.returnKeyType = UIReturnKeyGo;
+    self.passwordField.delegate = self;
+    self.passwordField.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.eyeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.eyeButton setImage:[UIImage systemImageNamed:@"eye"] forState:UIControlStateNormal];
+    self.eyeButton.tintColor = [UIColor secondaryLabelColor];
+    self.eyeButton.accessibilityLabel = @"Показать пароль";
+    self.eyeButton.frame = CGRectMake(0, 0, 36, 36);
+    [self.eyeButton addTarget:self action:@selector(togglePasswordVisibility) forControlEvents:UIControlEventTouchUpInside];
+    self.passwordField.rightView = self.eyeButton;
+    self.passwordField.rightViewMode = UITextFieldViewModeAlways;
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (self.loginField.text.length == 0) {
+        [self.loginField becomeFirstResponder];
+    }
+}
+
+- (void)togglePasswordVisibility {
+    BOOL nextSecure = !self.passwordField.secureTextEntry;
+    self.passwordField.secureTextEntry = nextSecure;
+    [self.eyeButton setImage:[UIImage systemImageNamed:(nextSecure ? @"eye" : @"eye.slash")] forState:UIControlStateNormal];
+    self.eyeButton.accessibilityLabel = nextSecure ? @"Показать пароль" : @"Скрыть пароль";
+}
+
+- (void)finishWithSuccess:(BOOL)ok {
+    if (self.finished) return;
+    self.finished = YES;
+    void (^cb)(BOOL) = self.onComplete;
+    self.onComplete = nil;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (cb) cb(ok);
+    }];
+}
+
+- (void)cancelTapped {
+    if (self.submitting) return;
+    [self finishWithSuccess:NO];
+}
+
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+    if (self.finished) return;
+    self.finished = YES;
+    void (^cb)(BOOL) = self.onComplete;
+    self.onComplete = nil;
+    if (cb) cb(NO);
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    if (textField == self.loginField) {
+        [self.passwordField becomeFirstResponder];
+    } else {
+        [self submitTapped];
+    }
+    return YES;
+}
+
+- (void)submitTapped {
+    if (self.submitting) return;
+    NSString *u = [self.loginField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    NSString *p = self.passwordField.text ?: @"";
+    if (u.length == 0 || p.length == 0) {
+        self.errorText = @"Введите логин и пароль";
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeError];
+        [self.tableView reloadData];
+        return;
+    }
+    [self.view endEditing:YES];
+    self.errorText = nil;
+    self.submitting = YES;
+    self.modalInPresentation = YES;
+    self.navigationController.modalInPresentation = YES;
+    [self.tableView reloadData];
+
+    __weak FHLoginSheetViewController *weakSelf = self;
+    [[FHClient shared] apiLoginWithUsername:u password:p completion:^(FHLoginResult *res) {
+        FHLoginSheetViewController *s = weakSelf;
+        if (!s) return;
+        s.submitting = NO;
+        s.modalInPresentation = NO;
+        s.navigationController.modalInPresentation = NO;
+        if (res.outcome == FHLoginOutcomeSuccess) {
+            [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
+            [s finishWithSuccess:YES];
+            return;
+        }
+        if (res.outcome == FHLoginOutcomeRequires2FA) {
+            void (^cb)(BOOL) = s.onComplete;
+            s.onComplete = nil;
+            s.finished = YES;
+            UIViewController *presenter = s.presentingViewController;
+            [s dismissViewControllerAnimated:YES completion:^{
+                if (presenter) {
+                    [FHActions present2FAFrom:presenter token:(res.twoFactorToken ?: @"") expiresIn:res.expiresIn message:res.message completion:cb];
+                } else if (cb) {
+                    cb(NO);
+                }
+            }];
+            return;
+        }
+        s.errorText = res.error.localizedDescription.length ? res.error.localizedDescription : @"Неверный логин или пароль";
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeError];
+        [s.tableView reloadData];
+    }];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
+    return 3;
+}
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return 2;
+    if (section == 1) return 1;
+    return 2;
+}
+
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) {
+        return self.errorText.length ? self.errorText : @"Используйте логин и пароль от аккаунта foghub.ru.";
+    }
+    return nil;
+}
+
+- (void)tableView:(UITableView *)tableView willDisplayFooterView:(UIView *)view forSection:(NSInteger)section {
+    if (section == 0 && [view isKindOfClass:[UITableViewHeaderFooterView class]]) {
+        UITableViewHeaderFooterView *hf = (UITableViewHeaderFooterView *)view;
+        hf.textLabel.textColor = self.errorText.length ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+    }
+}
+
+- (UITableViewCell *)fieldCell:(UITextField *)tf identifier:(NSString *)rid {
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:rid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:rid];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        [cell.contentView addSubview:tf];
+        UILayoutGuide *m = cell.contentView.layoutMarginsGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [tf.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:11.0],
+            [tf.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-11.0],
+            [tf.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
+            [tf.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+        ]];
+    }
+    tf.enabled = !self.submitting;
+    return cell;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section == 0) {
+        return (ip.row == 0) ? [self fieldCell:self.loginField identifier:@"l0"] : [self fieldCell:self.passwordField identifier:@"l1"];
+    }
+    if (ip.section == 1) {
+        UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"lSubmit"];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"lSubmit"];
+            cell.backgroundConfiguration = [UIBackgroundConfiguration clearConfiguration];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+            btn.tag = 901;
+            btn.translatesAutoresizingMaskIntoConstraints = NO;
+            [btn addTarget:self action:@selector(submitTapped) forControlEvents:UIControlEventTouchUpInside];
+            [cell.contentView addSubview:btn];
+            [NSLayoutConstraint activateConstraints:@[
+                [btn.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor],
+                [btn.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor],
+                [btn.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor],
+                [btn.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor],
+                [btn.heightAnchor constraintGreaterThanOrEqualToConstant:50.0],
+            ]];
+        }
+        UIButton *btn = (UIButton *)[cell.contentView viewWithTag:901];
+        UIButtonConfiguration *cfg = [UIButtonConfiguration filledButtonConfiguration];
+        cfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+        cfg.buttonSize = UIButtonConfigurationSizeLarge;
+        cfg.title = self.submitting ? @"Вход…" : @"Войти";
+        cfg.showsActivityIndicator = self.submitting;
+        btn.configuration = cfg;
+        btn.enabled = !self.submitting;
+        return cell;
+    }
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"lLink"]
+        ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"lLink"];
+    UIListContentConfiguration *cfg = [UIListContentConfiguration cellConfiguration];
+    cfg.text = (ip.row == 0) ? @"Забыли пароль?" : @"Создать аккаунт";
+    cfg.textProperties.color = self.view.tintColor;
+    cell.contentConfiguration = cfg;
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    cell.selectionStyle = self.submitting ? UITableViewCellSelectionStyleNone : UITableViewCellSelectionStyleDefault;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tableView deselectRowAtIndexPath:ip animated:YES];
+    if (self.submitting || ip.section != 2) return;
+    NSString *currentLogin = [self.loginField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    void (^cb)(BOOL) = self.onComplete;
+    self.onComplete = nil;
+    self.finished = YES;
+    UIViewController *presenter = self.presentingViewController;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (!presenter) {
+            if (cb) cb(NO);
+            return;
+        }
+        if (ip.row == 0) {
+            [FHActions presentPasswordRestoreFrom:presenter initialLogin:currentLogin completion:^(BOOL changed) {
+                if (cb) cb([FHClient shared].hasStoredAuth);
+            }];
+        } else {
+            [FHActions presentRegistrationFrom:presenter completion:cb];
+        }
+    }];
+}
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionBack) {
+        [self cancelTapped];
+        return YES;
+    }
+    return NO;
+}
+
+@end
+
+@interface FHActions (FHRestoreInternal)
++ (NSString *)extractRestoreToken:(nullable NSString *)raw;
+@end
+
+@interface FHPasswordRestoreSheetViewController : UITableViewController <UITextFieldDelegate, UIAdaptivePresentationControllerDelegate, FHGamepadNavigable>
+@property (nonatomic, copy, nullable) void (^onComplete)(BOOL changed);
+@property (nonatomic, strong) UITextField *tokenField;
+@property (nonatomic, strong) UITextField *pass1Field;
+@property (nonatomic, strong) UITextField *pass2Field;
+@property (nonatomic, strong) UIButton *eyeButton;
+@property (nonatomic, copy, nullable) NSString *errorText;
+@property (nonatomic) BOOL submitting;
+@property (nonatomic) BOOL finished;
+@end
+
+@implementation FHPasswordRestoreSheetViewController
+
+- (instancetype)init {
+    return [super initWithStyle:UITableViewStyleInsetGrouped];
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"Новый пароль";
+    self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemCancel
+                                                                              gamepadAction:FHGamepadActionBack
+                                                                                     target:self
+                                                                                   selector:@selector(cancelTapped)];
+    self.navigationController.presentationController.delegate = self;
+
+    self.tokenField = [UITextField new];
+    self.tokenField.placeholder = @"Токен или ссылка из Telegram/VK";
+    self.tokenField.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    self.tokenField.autocorrectionType = UITextAutocorrectionTypeNo;
+    self.tokenField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.tokenField.returnKeyType = UIReturnKeyNext;
+    self.tokenField.delegate = self;
+    self.tokenField.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UIButton *pasteBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [pasteBtn setTitle:@"Вставить" forState:UIControlStateNormal];
+    pasteBtn.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightMedium];
+    [pasteBtn sizeToFit];
+    [pasteBtn addTarget:self action:@selector(pasteTokenTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.tokenField.rightView = pasteBtn;
+    self.tokenField.rightViewMode = UITextFieldViewModeUnlessEditing;
+
+    self.pass1Field = [UITextField new];
+    self.pass1Field.placeholder = @"Новый пароль (8–20 символов)";
+    self.pass1Field.secureTextEntry = YES;
+    self.pass1Field.textContentType = UITextContentTypeNewPassword;
+    self.pass1Field.returnKeyType = UIReturnKeyNext;
+    self.pass1Field.delegate = self;
+    self.pass1Field.translatesAutoresizingMaskIntoConstraints = NO;
+
+    self.eyeButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    [self.eyeButton setImage:[UIImage systemImageNamed:@"eye"] forState:UIControlStateNormal];
+    self.eyeButton.tintColor = [UIColor secondaryLabelColor];
+    self.eyeButton.frame = CGRectMake(0, 0, 36, 36);
+    [self.eyeButton addTarget:self action:@selector(togglePasswordVisibility) forControlEvents:UIControlEventTouchUpInside];
+    self.pass1Field.rightView = self.eyeButton;
+    self.pass1Field.rightViewMode = UITextFieldViewModeAlways;
+
+    self.pass2Field = [UITextField new];
+    self.pass2Field.placeholder = @"Повторите пароль";
+    self.pass2Field.secureTextEntry = YES;
+    self.pass2Field.textContentType = UITextContentTypeNewPassword;
+    self.pass2Field.returnKeyType = UIReturnKeyDone;
+    self.pass2Field.delegate = self;
+    self.pass2Field.translatesAutoresizingMaskIntoConstraints = NO;
+}
+
+- (void)pasteTokenTapped {
+    NSString *clip = [UIPasteboard generalPasteboard].string;
+    if (clip.length > 0) {
+        self.tokenField.text = [FHActions extractRestoreToken:clip];
+        [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
+    }
+}
+
+- (void)togglePasswordVisibility {
+    BOOL nextSecure = !self.pass1Field.secureTextEntry;
+    self.pass1Field.secureTextEntry = nextSecure;
+    self.pass2Field.secureTextEntry = nextSecure;
+    [self.eyeButton setImage:[UIImage systemImageNamed:(nextSecure ? @"eye" : @"eye.slash")] forState:UIControlStateNormal];
+}
+
+- (void)finishChanged:(BOOL)ok openLogin:(BOOL)openLogin {
+    if (self.finished) return;
+    self.finished = YES;
+    void (^cb)(BOOL) = self.onComplete;
+    self.onComplete = nil;
+    UIViewController *presenter = self.presentingViewController;
+    [self dismissViewControllerAnimated:YES completion:^{
+        if (openLogin && presenter) {
+            [FHActions presentLoginFrom:presenter completion:cb];
+        } else if (cb) {
+            cb(ok);
+        }
+    }];
+}
+
+- (void)cancelTapped {
+    if (self.submitting) return;
+    [self finishChanged:NO openLogin:NO];
+}
+
+- (void)presentationControllerDidDismiss:(UIPresentationController *)presentationController {
+    if (self.finished) return;
+    self.finished = YES;
+    void (^cb)(BOOL) = self.onComplete;
+    self.onComplete = nil;
+    if (cb) cb(NO);
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    if (textField == self.tokenField) [self.pass1Field becomeFirstResponder];
+    else if (textField == self.pass1Field) [self.pass2Field becomeFirstResponder];
+    else [self submitTapped];
+    return YES;
+}
+
+- (void)submitTapped {
+    if (self.submitting) return;
+    NSString *tok = [FHActions extractRestoreToken:self.tokenField.text];
+    NSString *p1 = self.pass1Field.text ?: @"";
+    NSString *p2 = self.pass2Field.text ?: @"";
+    if (tok.length == 0) {
+        self.errorText = @"Укажите токен или ссылку из сообщения";
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeError];
+        [self.tableView reloadData];
+        return;
+    }
+    if (p1.length < 8 || p1.length > 20) {
+        self.errorText = @"Пароль должен быть от 8 до 20 символов";
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeError];
+        [self.tableView reloadData];
+        return;
+    }
+    if (![p1 isEqualToString:p2]) {
+        self.errorText = @"Пароли не совпадают";
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeError];
+        [self.tableView reloadData];
+        return;
+    }
+    [self.view endEditing:YES];
+    self.errorText = nil;
+    self.submitting = YES;
+    self.modalInPresentation = YES;
+    self.navigationController.modalInPresentation = YES;
+    [self.tableView reloadData];
+
+    __weak FHPasswordRestoreSheetViewController *weakSelf = self;
+    [[FHClient shared] changePasswordWithToken:tok newPassword:p1 completion:^(BOOL ok, NSString *msg) {
+        FHPasswordRestoreSheetViewController *s = weakSelf;
+        if (!s) return;
+        s.submitting = NO;
+        s.modalInPresentation = NO;
+        s.navigationController.modalInPresentation = NO;
+        if (!ok) {
+            s.errorText = msg.length ? msg : @"Не удалось сменить пароль";
+            [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeError];
+            [s.tableView reloadData];
+            return;
+        }
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
+        [s finishChanged:YES openLogin:YES];
+    }];
+}
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 2; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section { return section == 0 ? 3 : 1; }
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) return self.errorText.length ? self.errorText : @"Вставьте токен или полную ссылку из Telegram/VK и задайте новый пароль.";
+    return nil;
+}
+- (void)tableView:(UITableView *)tableView willDisplayFooterView:(UIView *)view forSection:(NSInteger)section {
+    if (section == 0 && [view isKindOfClass:[UITableViewHeaderFooterView class]]) {
+        ((UITableViewHeaderFooterView *)view).textLabel.textColor = self.errorText.length ? [UIColor systemRedColor] : [UIColor secondaryLabelColor];
+    }
+}
+- (UITableViewCell *)fieldCell:(UITextField *)tf rid:(NSString *)rid {
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:rid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:rid];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        [cell.contentView addSubview:tf];
+        UILayoutGuide *m = cell.contentView.layoutMarginsGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [tf.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor constant:11.0],
+            [tf.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor constant:-11.0],
+            [tf.leadingAnchor constraintEqualToAnchor:m.leadingAnchor],
+            [tf.trailingAnchor constraintEqualToAnchor:m.trailingAnchor],
+        ]];
+    }
+    tf.enabled = !self.submitting;
+    return cell;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section == 0) {
+        if (ip.row == 0) return [self fieldCell:self.tokenField rid:@"r0"];
+        if (ip.row == 1) return [self fieldCell:self.pass1Field rid:@"r1"];
+        return [self fieldCell:self.pass2Field rid:@"r2"];
+    }
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"rSub"];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:@"rSub"];
+        cell.backgroundConfiguration = [UIBackgroundConfiguration clearConfiguration];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.tag = 911;
+        btn.translatesAutoresizingMaskIntoConstraints = NO;
+        [btn addTarget:self action:@selector(submitTapped) forControlEvents:UIControlEventTouchUpInside];
+        [cell.contentView addSubview:btn];
+        [NSLayoutConstraint activateConstraints:@[
+            [btn.topAnchor constraintEqualToAnchor:cell.contentView.topAnchor],
+            [btn.bottomAnchor constraintEqualToAnchor:cell.contentView.bottomAnchor],
+            [btn.leadingAnchor constraintEqualToAnchor:cell.contentView.leadingAnchor],
+            [btn.trailingAnchor constraintEqualToAnchor:cell.contentView.trailingAnchor],
+            [btn.heightAnchor constraintGreaterThanOrEqualToConstant:50.0],
+        ]];
+    }
+    UIButton *btn = (UIButton *)[cell.contentView viewWithTag:911];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration filledButtonConfiguration];
+    cfg.cornerStyle = UIButtonConfigurationCornerStyleLarge;
+    cfg.buttonSize = UIButtonConfigurationSizeLarge;
+    cfg.title = self.submitting ? @"Сохранение…" : @"Сменить пароль";
+    cfg.showsActivityIndicator = self.submitting;
+    btn.configuration = cfg;
+    btn.enabled = !self.submitting;
+    return cell;
+}
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionBack) { [self cancelTapped]; return YES; }
+    return NO;
+}
+
+@end
 
 static UIViewController * _Nullable FHUsablePresenter(UIViewController * _Nullable vc) {
     if (!vc) return nil;
@@ -75,7 +588,7 @@ static NSMutableSet<NSNumber *> *FHResolvingPcIds(void) {
 
 + (void)showError:(NSString *)message from:(UIViewController *)vc {
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"FogHub" message:message preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
     FHPresentSafely(vc, a, 6, nil, nil);
 }
 
@@ -96,62 +609,11 @@ static NSMutableSet<NSNumber *> *FHResolvingPcIds(void) {
         if (completion) completion(NO);
         return;
     }
-    __weak UIViewController *weakVc = vc;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Вход в FogHub"
-                                                               message:@"Логин и пароль от foghub.ru."
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Логин";
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo;
-        tf.textContentType = UITextContentTypeUsername;
-    }];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Пароль";
-        tf.secureTextEntry = YES;
-        tf.textContentType = UITextContentTypePassword;
-    }];
-    __weak UIAlertController *wa = a;
-    [a addAction:[UIAlertAction actionWithTitle:@"Войти" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        NSString *u = [wa.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
-        NSString *p = wa.textFields[1].text ?: @"";
-        if (u.length == 0 || p.length == 0) {
-            UIViewController *s = FHUsablePresenter(weakVc);
-            if (s) [self showError:@"Введите логин и пароль" from:s];
-            if (completion) completion(NO);
-            return;
-        }
-        [[FHClient shared] apiLoginWithUsername:u password:p completion:^(FHLoginResult *res) {
-            UIViewController *s = FHUsablePresenter(weakVc);
-            if (res.outcome == FHLoginOutcomeSuccess) {
-                if (completion) completion(YES);
-            } else if (res.outcome == FHLoginOutcomeRequires2FA) {
-                if (s) {
-                    [self present2FAFrom:s token:res.twoFactorToken ?: @"" expiresIn:res.expiresIn message:res.message completion:completion];
-                } else if (completion) {
-                    completion(NO);
-                }
-            } else {
-                if (s) [FHActions showError:res.error.localizedDescription ?: @"Вход не удался" from:s];
-                if (completion) completion(NO);
-            }
-        }];
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Забыли пароль?" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        NSString *u = [wa.textFields[0].text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        UIViewController *s = FHUsablePresenter(weakVc);
-        if (!s) {
-            if (completion) completion(NO);
-            return;
-        }
-        [self presentPasswordRestoreFrom:s initialLogin:u completion:^(BOOL changed) {
-            if (completion) completion([FHClient shared].hasStoredAuth);
-        }];
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
-        if (completion) completion(NO);
-    }]];
-    FHPresentSafely(vc, a, 6, nil, ^{ if (completion) completion(NO); });
+    FHLoginSheetViewController *login = [FHLoginSheetViewController new];
+    login.onComplete = completion;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:login];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    FHPresentSafely(vc, nav, 6, nil, ^{ if (completion) completion(NO); });
 }
 
 + (void)present2FAFrom:(UIViewController *)vc
@@ -200,7 +662,7 @@ static NSMutableSet<NSNumber *> *FHResolvingPcIds(void) {
         tf.textContentType = UITextContentTypeUsername;
     }];
     __weak UIAlertController *wa = a;
-    [a addAction:[UIAlertAction actionWithTitle:@"Отправить ссылку" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Отправить ссылку" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
         NSString *u = [wa.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
         if (u.length == 0) {
             UIViewController *s = FHUsablePresenter(weakVc);
@@ -222,23 +684,23 @@ static NSMutableSet<NSNumber *> *FHResolvingPcIds(void) {
             UIAlertController *next = [UIAlertController alertControllerWithTitle:@"Восстановление пароля"
                                                                           message:msg
                                                                    preferredStyle:UIAlertControllerStyleAlert];
-            [next addAction:[UIAlertAction actionWithTitle:@"Ввести токен и новый пароль" style:UIAlertActionStyleDefault handler:^(UIAlertAction *y) {
+            [next addAction:[UIAlertAction fh_actionWithTitle:@"Ввести токен и новый пароль" style:UIAlertActionStyleDefault handler:^(UIAlertAction *y) {
                 UIViewController *s2 = FHUsablePresenter(weakVc);
                 if (s2) [self presentChangePasswordWithTokenFrom:s2 completion:completion];
                 else if (completion) completion(NO);
             }]];
-            [next addAction:[UIAlertAction actionWithTitle:@"Закрыть" style:UIAlertActionStyleCancel handler:^(UIAlertAction *y) {
+            [next addAction:[UIAlertAction fh_actionWithTitle:@"Закрыть" style:UIAlertActionStyleCancel handler:^(UIAlertAction *y) {
                 if (completion) completion(NO);
             }]];
             FHPresentSafely(weakVc, next, 6, nil, ^{ if (completion) completion(NO); });
         }];
     }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Уже есть токен" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Уже есть токен" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
         UIViewController *s = FHUsablePresenter(weakVc);
         if (s) [self presentChangePasswordWithTokenFrom:s completion:completion];
         else if (completion) completion(NO);
     }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
         if (completion) completion(NO);
     }]];
     FHPresentSafely(vc, a, 6, nil, ^{ if (completion) completion(NO); });
@@ -250,63 +712,11 @@ static NSMutableSet<NSNumber *> *FHResolvingPcIds(void) {
         if (completion) completion(NO);
         return;
     }
-    __weak UIViewController *weakVc = vc;
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Новый пароль"
-                                                               message:@"Вставьте токен (или полную ссылку) из Telegram/VK и задайте новый пароль (8-20 символов)."
-                                                        preferredStyle:UIAlertControllerStyleAlert];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Токен или ссылка из сообщения";
-        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
-        tf.autocorrectionType = UITextAutocorrectionTypeNo;
-    }];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Новый пароль (8-20 символов)";
-        tf.secureTextEntry = YES;
-        tf.textContentType = UITextContentTypeNewPassword;
-    }];
-    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
-        tf.placeholder = @"Повторите пароль";
-        tf.secureTextEntry = YES;
-        tf.textContentType = UITextContentTypeNewPassword;
-    }];
-    __weak UIAlertController *wa = a;
-    [a addAction:[UIAlertAction actionWithTitle:@"Сменить пароль" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
-        NSString *tok = [self extractRestoreToken:wa.textFields[0].text];
-        NSString *p1 = wa.textFields[1].text ?: @"";
-        NSString *p2 = wa.textFields[2].text ?: @"";
-        UIViewController *s = FHUsablePresenter(weakVc);
-        if (tok.length == 0) { if (s) [self showError:@"Укажите токен сброса" from:s]; if (completion) completion(NO); return; }
-        if (p1.length < 8 || p1.length > 20) { if (s) [self showError:@"Пароль должен быть от 8 до 20 символов" from:s]; if (completion) completion(NO); return; }
-        if (![p1 isEqualToString:p2]) { if (s) [self showError:@"Пароли не совпадают" from:s]; if (completion) completion(NO); return; }
-        [[FHClient shared] changePasswordWithToken:tok newPassword:p1 completion:^(BOOL ok, NSString *msg) {
-            UIViewController *s2 = FHUsablePresenter(weakVc);
-            if (!ok) {
-                if (s2) [self showError:msg ?: @"Не удалось сменить пароль" from:s2];
-                if (completion) completion(NO);
-                return;
-            }
-            if (!s2) {
-                if (completion) completion(YES);
-                return;
-            }
-            UIAlertController *done = [UIAlertController alertControllerWithTitle:@"FogHub"
-                                                                          message:msg ?: @"Пароль успешно изменён."
-                                                                   preferredStyle:UIAlertControllerStyleAlert];
-            [done addAction:[UIAlertAction actionWithTitle:@"Войти" style:UIAlertActionStyleDefault handler:^(UIAlertAction *y) {
-                UIViewController *s3 = FHUsablePresenter(weakVc);
-                if (s3) [self presentLoginFrom:s3 completion:completion];
-                else if (completion) completion(YES);
-            }]];
-            [done addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:^(UIAlertAction *y) {
-                if (completion) completion(YES);
-            }]];
-            FHPresentSafely(weakVc, done, 6, nil, ^{ if (completion) completion(YES); });
-        }];
-    }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
-        if (completion) completion(NO);
-    }]];
-    FHPresentSafely(vc, a, 6, nil, ^{ if (completion) completion(NO); });
+    FHPasswordRestoreSheetViewController *sheet = [FHPasswordRestoreSheetViewController new];
+    sheet.onComplete = completion;
+    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:sheet];
+    nav.modalPresentationStyle = UIModalPresentationFormSheet;
+    FHPresentSafely(vc, nav, 6, nil, ^{ if (completion) completion(NO); });
 }
 
 + (void)presentRegistrationFrom:(UIViewController *)vc completion:(void (^)(BOOL))completion {
@@ -397,21 +807,28 @@ static NSMutableSet<NSNumber *> *FHResolvingPcIds(void) {
                                                 [lines addObject:[NSString stringWithFormat:@"Начало: %@", finalPs.session.dateStart]];
                                             }
                                             if (addr.length) {
-                                                [lines addObject:[NSString stringWithFormat:@"Адрес Moonlight: %@", addr]];
+                                                [lines addObject:[NSString stringWithFormat:@"Адрес сервера: %@", addr]];
                                             }
                                             if (finalPs.message.length) {
                                                 [lines addObject:finalPs.message];
                                             }
-                                            [lines addObject:@"Если не подключитесь, завершите сессию на экране FogHub, чтобы не тратить баланс."];
+                                            [lines addObject:@"Если не подключитесь, завершите сессию в FogHub, чтобы не тратить баланс."];
                                             UIAlertController *done = [UIAlertController alertControllerWithTitle:@"Сессия началась"
                                                                                                           message:[lines componentsJoinedByString:@"\n"]
                                                                                                    preferredStyle:UIAlertControllerStyleAlert];
                                             if (addr.length) {
-                                                [done addAction:[UIAlertAction actionWithTitle:@"Добавить в Moonlight" style:UIAlertActionStyleDefault handler:^(UIAlertAction *y) {
+                                                [done addAction:[UIAlertAction fh_actionWithTitle:@"Подключиться к ПК" style:UIAlertActionStyleDefault handler:^(UIAlertAction *y) {
                                                     [FHActions addToMoonlight:addr pcId:pcId];
                                                 }]];
                                             }
-                                            [done addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+                                            NSString *micURL = finalPs.urlMicrophone.length > 0 ? finalPs.urlMicrophone : ps.urlMicrophone;
+                                            if ([FHActions isValidMicrophoneURLString:micURL]) {
+                                                [done addAction:[UIAlertAction fh_actionWithTitle:@"Подключить микрофон" style:UIAlertActionStyleDefault handler:^(UIAlertAction *y) {
+                                                    UIViewController *p = FHUsablePresenter(weakVc);
+                                                    if (p) [FHActions openMicrophoneURLString:micURL from:p];
+                                                }]];
+                                            }
+                                            [done addAction:[UIAlertAction fh_actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
                                             FHPresentSafely(weakVc, done, 6, nil, nil);
                                             if (completion) completion(YES, addr.length ? addr : nil);
                                         };
@@ -459,7 +876,7 @@ static NSMutableSet<NSNumber *> *FHResolvingPcIds(void) {
                                                 UIAlertController *warn = [UIAlertController alertControllerWithTitle:@"Результат брони неизвестен"
                                                                                                               message:msg
                                                                                                        preferredStyle:UIAlertControllerStyleAlert];
-                                                [warn addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+                                                [warn addAction:[UIAlertAction fh_actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
                                                 FHPresentSafely(weakVc, warn, 6, nil, nil);
                                             }
                                             if (completion) completion(NO, nil);
@@ -517,10 +934,10 @@ static NSMutableSet<NSNumber *> *FHResolvingPcIds(void) {
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Завершить сессию?"
                                                                message:[parts componentsJoinedByString:@" · "]
                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:^(UIAlertAction *x) {
         if (completion) completion(NO);
     }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Завершить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Завершить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
         if ([closingIds containsObject:@(sessionId)]) {
             if (completion) completion(NO);
             return;
@@ -605,13 +1022,51 @@ static NSMutableSet<NSNumber *> *FHResolvingPcIds(void) {
                 if (completion) completion(YES);
             } else {
                 UIViewController *s = FHUsablePresenter(weakVc);
-                if (s) [FHActions showError:err.localizedDescription ?: @"Адрес Moonlight не найден" from:s];
+                if (s) [FHActions showError:err.localizedDescription ?: @"Адрес игрового ПК не найден" from:s];
                 if (completion) completion(NO);
             }
         };
         if ([NSThread isMainThread]) finish();
         else dispatch_async(dispatch_get_main_queue(), finish);
     }];
+}
+
++ (BOOL)isValidMicrophoneURLString:(nullable NSString *)rawURL {
+    if (![rawURL isKindOfClass:[NSString class]]) return NO;
+    NSString *trimmed = [rawURL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trimmed.length == 0) return NO;
+    NSURL *url = [NSURL URLWithString:trimmed];
+    if (!url) return NO;
+    NSString *scheme = [url.scheme lowercaseString];
+    if (![scheme isEqualToString:@"fogmic"]) return NO;
+    return url.host.length > 0;
+}
+
++ (void)openMicrophoneURLString:(nullable NSString *)rawURL from:(UIViewController *)vc {
+    NSString *trimmed = [rawURL stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    if (![self isValidMicrophoneURLString:trimmed]) {
+        [self showError:@"Некорректная ссылка микрофона." from:vc];
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:trimmed];
+    if (!url) {
+        [self showError:@"Некорректная ссылка микрофона." from:vc];
+        return;
+    }
+    __weak UIViewController *weakVc = vc;
+    dispatch_block_t openBlock = ^{
+        [[UIApplication sharedApplication] openURL:url options:@{} completionHandler:^(BOOL success) {
+            if (success) return;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                UIViewController *target = FHUsablePresenter(weakVc);
+                if (target) {
+                    [FHActions showError:@"Не удалось открыть микрофон. Установите приложение FogHub Micro для ссылок fogmic://." from:target];
+                }
+            });
+        }];
+    };
+    if ([NSThread isMainThread]) openBlock();
+    else dispatch_async(dispatch_get_main_queue(), openBlock);
 }
 
 static void (^sAddHostHandler)(NSString *);

@@ -86,6 +86,7 @@
 		FB1A681A213284FB00507771 /* UIAppView.m in Sources */ = {isa = PBXBuildFile; fileRef = FBDE86E519F82297001C18A8 /* UIAppView.m */; };
 		FB1A681B213284FB00507771 /* ComputerScrollView.m in Sources */ = {isa = PBXBuildFile; fileRef = FB1D59961BBCCB6400F482CA /* ComputerScrollView.m */; };
 		FB1A681C213284FB00507771 /* AppCollectionView.m in Sources */ = {isa = PBXBuildFile; fileRef = FB1D59991BBCCD7E00F482CA /* AppCollectionView.m */; };
+		AA261C001122334455660002 /* AppIcon.icon in Resources */ = {isa = PBXBuildFile; fileRef = AA261C001122334455660001 /* AppIcon.icon */; };
 		FB1A681E21328A1B00507771 /* Images.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = FB290D0819B2C406004C83CF /* Images.xcassets */; };
 		FB1D59971BBCCB6400F482CA /* ComputerScrollView.m in Sources */ = {isa = PBXBuildFile; fileRef = FB1D59961BBCCB6400F482CA /* ComputerScrollView.m */; };
 		FB1D599A1BBCCD7E00F482CA /* AppCollectionView.m in Sources */ = {isa = PBXBuildFile; fileRef = FB1D59991BBCCD7E00F482CA /* AppCollectionView.m */; };
@@ -166,6 +167,11 @@
 		F0C100020001000100010012 /* FHMyBookingsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010012 /* FHMyBookingsViewController.m */; };
 		F0C100020001000100010014 /* FHBalanceViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010014 /* FHBalanceViewController.m */; };
 		F0C100020001000100010016 /* FHOperationsViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010016 /* FHOperationsViewController.m */; };
+		F0C100020001000100010018 /* FHResponseCache.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C100010001000100010018 /* FHResponseCache.m */; };
+		F0C10002000100010001001A /* FHGamepadService.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C10001000100010001001A /* FHGamepadService.m */; };
+		F0C10002000100010001001C /* FHGamepadGlyphView.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C10001000100010001001C /* FHGamepadGlyphView.m */; };
+		F0C10002000100010001001E /* FHSentryManager.m in Sources */ = {isa = PBXBuildFile; fileRef = F0C10001000100010001001E /* FHSentryManager.m */; };
+		F0C100030001000100010003 /* Sentry in Frameworks */ = {isa = PBXBuildFile; productRef = F0C100030001000100010002 /* Sentry */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -271,6 +277,7 @@
 		FB290D0219B2C406004C83CF /* AppDelegate.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = AppDelegate.h; sourceTree = "<group>"; };
 		FB290D0319B2C406004C83CF /* AppDelegate.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = AppDelegate.m; sourceTree = "<group>"; };
 		FB290D0619B2C406004C83CF /* Limelight.xcdatamodel */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcdatamodel; path = Limelight.xcdatamodel; sourceTree = "<group>"; };
+		AA261C001122334455660001 /* AppIcon.icon */ = {isa = PBXFileReference; lastKnownFileType = folder; path = AppIcon.icon; sourceTree = "<group>"; };
 		FB290D0819B2C406004C83CF /* Images.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Images.xcassets; sourceTree = "<group>"; };
 		FB290E7819B37D81004C83CF /* iPad.storyboard */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.storyboard; path = iPad.storyboard; sourceTree = SOURCE_ROOT; };
 		FB290E7A19B38036004C83CF /* iPhone.storyboard */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = file.storyboard; path = iPhone.storyboard; sourceTree = SOURCE_ROOT; };
@@ -411,6 +418,14 @@
 		F0C100010001000100010014 /* FHBalanceViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHBalanceViewController.m; sourceTree = "<group>"; };
 		F0C100010001000100010015 /* FHOperationsViewController.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHOperationsViewController.h; sourceTree = "<group>"; };
 		F0C100010001000100010016 /* FHOperationsViewController.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHOperationsViewController.m; sourceTree = "<group>"; };
+		F0C100010001000100010017 /* FHResponseCache.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHResponseCache.h; sourceTree = "<group>"; };
+		F0C100010001000100010018 /* FHResponseCache.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHResponseCache.m; sourceTree = "<group>"; };
+		F0C100010001000100010019 /* FHGamepadService.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHGamepadService.h; sourceTree = "<group>"; };
+		F0C10001000100010001001A /* FHGamepadService.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHGamepadService.m; sourceTree = "<group>"; };
+		F0C10001000100010001001B /* FHGamepadGlyphView.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHGamepadGlyphView.h; sourceTree = "<group>"; };
+		F0C10001000100010001001C /* FHGamepadGlyphView.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHGamepadGlyphView.m; sourceTree = "<group>"; };
+		F0C10001000100010001001D /* FHSentryManager.h */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.h; path = FHSentryManager.h; sourceTree = "<group>"; };
+		F0C10001000100010001001E /* FHSentryManager.m */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = sourcecode.c.objc; path = FHSentryManager.m; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -444,6 +459,7 @@
 				FB290CF819B2C406004C83CF /* CoreData.framework in Frameworks */,
 				98181BED2791281100E43572 /* CoreMotion.framework in Frameworks */,
 				F74BEF9C2C1A705600224667 /* OpenSSL in Frameworks */,
+				F0C100030001000100010003 /* Sentry in Frameworks */,
 				98882A072AF60F7200C5A11C /* libavformat.a in Frameworks */,
 				FB290CF619B2C406004C83CF /* UIKit.framework in Frameworks */,
 				FB290CF219B2C406004C83CF /* Foundation.framework in Frameworks */,
@@ -555,6 +571,7 @@
 				FB290E7819B37D81004C83CF /* iPad.storyboard */,
 				FB290E7A19B38036004C83CF /* iPhone.storyboard */,
 				FB89463719F6473800339C8A /* Launch Screen.xib */,
+				AA261C001122334455660001 /* AppIcon.icon */,
 				FB290D0819B2C406004C83CF /* Images.xcassets */,
 				FB290D0519B2C406004C83CF /* Limelight.xcdatamodeld */,
 				FB1D59951BBCCB6400F482CA /* ComputerScrollView.h */,
@@ -840,6 +857,14 @@
 				F0C100010001000100010014 /* FHBalanceViewController.m */,
 				F0C100010001000100010015 /* FHOperationsViewController.h */,
 				F0C100010001000100010016 /* FHOperationsViewController.m */,
+				F0C100010001000100010017 /* FHResponseCache.h */,
+				F0C100010001000100010018 /* FHResponseCache.m */,
+				F0C100010001000100010019 /* FHGamepadService.h */,
+				F0C10001000100010001001A /* FHGamepadService.m */,
+				F0C10001000100010001001B /* FHGamepadGlyphView.h */,
+				F0C10001000100010001001C /* FHGamepadGlyphView.m */,
+				F0C10001000100010001001D /* FHSentryManager.h */,
+				F0C10001000100010001001E /* FHSentryManager.m */,
 			);
 			path = FogHub;
 			sourceTree = "<group>";
@@ -884,6 +909,7 @@
 			name = Moonlight;
 			packageProductDependencies = (
 				F74BEF9B2C1A705600224667 /* OpenSSL */,
+				F0C100030001000100010002 /* Sentry */,
 			);
 			productName = Limelight;
 			productReference = FB290CEE19B2C406004C83CF /* Moonlight.app */;
@@ -926,6 +952,7 @@
 			mainGroup = FB290CE519B2C406004C83CF;
 			packageReferences = (
 				F74BEF9A2C1A705600224667 /* XCRemoteSwiftPackageReference "OpenSSL-Package" */,
+				F0C100030001000100010001 /* XCRemoteSwiftPackageReference "sentry-cocoa" */,
 			);
 			productRefGroup = FB290CEF19B2C406004C83CF /* Products */;
 			projectDirPath = "";
@@ -980,6 +1007,7 @@
 				FB290CFE19B2C406004C83CF /* InfoPlist.strings in Resources */,
 				FB290E7B19B38036004C83CF /* iPhone.storyboard in Resources */,
 				FB290D0919B2C406004C83CF /* Images.xcassets in Resources */,
+				AA261C001122334455660002 /* AppIcon.icon in Resources */,
 				FB89463819F6473800339C8A /* Launch Screen.xib in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -1074,6 +1102,10 @@
 				F0C100020001000100010012 /* FHMyBookingsViewController.m in Sources */,
 				F0C100020001000100010014 /* FHBalanceViewController.m in Sources */,
 				F0C100020001000100010016 /* FHOperationsViewController.m in Sources */,
+				F0C100020001000100010018 /* FHResponseCache.m in Sources */,
+				F0C10002000100010001001A /* FHGamepadService.m in Sources */,
+				F0C10002000100010001001C /* FHGamepadGlyphView.m in Sources */,
+				F0C10002000100010001001E /* FHSentryManager.m in Sources */,
 				FB290D0719B2C406004C83CF /* Limelight.xcdatamodeld in Sources */,
 				9819CC22254F180F008A7C8E /* AbsoluteTouchHandler.m in Sources */,
 				9819CC14254F107A008A7C8E /* RelativeTouchHandler.m in Sources */,
@@ -1423,7 +1455,7 @@
 					"$(PROJECT_DIR)/libs/SDL2/lib/iOS-Sim",
 					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
 				);
-				MARKETING_VERSION = 2.0;
+				MARKETING_VERSION = 3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = foghub.moonlight;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE = "";
@@ -1473,7 +1505,7 @@
 					"$(PROJECT_DIR)/libs/SDL2/lib/iOS-Sim",
 					"$(PROJECT_DIR)/libs/FFmpeg/lib/iOS-Sim",
 				);
-				MARKETING_VERSION = 2.0;
+				MARKETING_VERSION = 3.0;
 				PRODUCT_BUNDLE_IDENTIFIER = foghub.moonlight;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				PROVISIONING_PROFILE = "";
@@ -1521,6 +1553,14 @@
 /* End XCConfigurationList section */
 
 /* Begin XCRemoteSwiftPackageReference section */
+		F0C100030001000100010001 /* XCRemoteSwiftPackageReference "sentry-cocoa" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/getsentry/sentry-cocoa.git";
+			requirement = {
+				kind = exactVersion;
+				version = 8.58.4;
+			};
+		};
 		F74BEF9A2C1A705600224667 /* XCRemoteSwiftPackageReference "OpenSSL-Package" */ = {
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/krzyzanowskim/OpenSSL-Package.git";
@@ -1532,6 +1572,11 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		F0C100030001000100010002 /* Sentry */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = F0C100030001000100010001 /* XCRemoteSwiftPackageReference "sentry-cocoa" */;
+			productName = Sentry;
+		};
 		F74BEF9B2C1A705600224667 /* OpenSSL */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = F74BEF9A2C1A705600224667 /* XCRemoteSwiftPackageReference "OpenSSL-Package" */;

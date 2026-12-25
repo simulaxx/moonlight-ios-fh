@@ -6,10 +6,13 @@
 
 #import "FHLogViewController.h"
 #import "FHDiagLog.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
 #import <sys/utsname.h>
 
-@interface FHLogViewController ()
+@interface FHLogViewController () <FHGamepadNavigable>
 @property (nonatomic, strong) UITextView *textView;
+@property (nonatomic, strong) UIBarButtonItem *shareBarItem;
 @end
 
 @implementation FHLogViewController
@@ -18,7 +21,7 @@
     NSDictionary *info = [NSBundle mainBundle].infoDictionary;
     struct utsname u; uname(&u);
     return [NSString stringWithFormat:@"%@ %@ (build %@), commit %@, iOS %@, %s",
-            info[@"CFBundleDisplayName"] ?: @"Moonlight FH", info[@"CFBundleShortVersionString"] ?: @"?",
+            info[@"CFBundleDisplayName"] ?: @"FogHub", info[@"CFBundleShortVersionString"] ?: @"?",
             info[@"CFBundleVersion"] ?: @"?", info[@"FHGitCommit"] ?: @"неизвестен",
             [UIDevice currentDevice].systemVersion, u.machine];
 }
@@ -47,15 +50,30 @@
         [self.textView.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:8],
         [self.textView.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-8],
     ]];
-    self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithTitle:@"Готово" style:UIBarButtonItemStyleDone target:self action:@selector(close)];
-    UIBarButtonItem *share = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAction target:self action:@selector(share:)];
+    self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemDone
+                                                                              gamepadAction:FHGamepadActionBack
+                                                                                     target:self
+                                                                                   selector:@selector(close)];
+    UIBarButtonItem *share = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemAction
+                                                               gamepadAction:FHGamepadActionMenu
+                                                                      target:self
+                                                                    selector:@selector(share:)];
     share.accessibilityLabel = @"Поделиться";
-    UIBarButtonItem *copy = [[UIBarButtonItem alloc] initWithTitle:@"Скопировать" style:UIBarButtonItemStylePlain target:self action:@selector(copyAll)];
+    self.shareBarItem = share;
+    UIBarButtonItem *copy = [FHGamepadGlyphView barButtonItemWithTitle:@"Скопировать"
+                                                           systemImage:nil
+                                                         gamepadAction:FHGamepadActionSecondary
+                                                                target:self
+                                                              selector:@selector(copyAll)];
     self.navigationItem.rightBarButtonItems = @[share, copy];
     self.toolbarItems = @[
         [[UIBarButtonItem alloc] initWithTitle:@"Очистить" style:UIBarButtonItemStylePlain target:self action:@selector(clearLog)],
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemFlexibleSpace target:nil action:nil],
-        [[UIBarButtonItem alloc] initWithTitle:@"Обновить" style:UIBarButtonItemStylePlain target:self action:@selector(reload)],
+        [FHGamepadGlyphView barButtonItemWithTitle:@"Обновить"
+                                       systemImage:nil
+                                     gamepadAction:FHGamepadActionRefresh
+                                            target:self
+                                          selector:@selector(reload)],
     ];
     self.navigationController.toolbarHidden = NO;
     [self reload];
@@ -99,13 +117,48 @@
 
 - (void)clearLog {
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Очистить журнал?" message:nil preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
     __weak FHLogViewController *weakSelf = self;
-    [a addAction:[UIAlertAction actionWithTitle:@"Очистить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Очистить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
         [[FHDiagLog shared] clear];
         [weakSelf reload];
     }]];
     [self presentViewController:a animated:YES completion:nil];
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadDirection:(FHGamepadDirection)direction {
+    if (direction != FHGamepadDirectionUp && direction != FHGamepadDirectionDown) {
+        return NO;
+    }
+    CGFloat step = MAX(100.0, self.textView.bounds.size.height * 0.45);
+    UIEdgeInsets insets = self.textView.adjustedContentInset;
+    CGFloat minY = -insets.top;
+    CGFloat maxY = MAX(minY, self.textView.contentSize.height + insets.bottom - self.textView.bounds.size.height);
+    CGFloat nextY = self.textView.contentOffset.y + (direction == FHGamepadDirectionDown ? step : -step);
+    nextY = MAX(minY, MIN(maxY, nextY));
+    [self.textView setContentOffset:CGPointMake(self.textView.contentOffset.x, nextY) animated:YES];
+    return YES;
+}
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    switch (action) {
+        case FHGamepadActionBack:
+            [self close];
+            return YES;
+        case FHGamepadActionRefresh:
+            [self reload];
+            return YES;
+        case FHGamepadActionSecondary:
+            [self copyAll];
+            return YES;
+        case FHGamepadActionMenu:
+            [self share:self.shareBarItem];
+            return YES;
+        default:
+            return NO;
+    }
 }
 
 @end

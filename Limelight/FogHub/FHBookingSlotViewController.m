@@ -7,6 +7,9 @@
 #import "FHBookingSlotViewController.h"
 #import "FHClient.h"
 #import "FHActions.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
+#import <UserNotifications/UserNotifications.h>
 
 typedef NS_ENUM(NSInteger, FHBookingSection) {
     FHBookingSectionSummary = 0,
@@ -68,6 +71,53 @@ static NSString *FHMskTimeString(NSDate *date) {
     }
 }
 
+static BOOL FHDeviceDiffersFromMsk(NSDate *date) {
+    return [[NSTimeZone localTimeZone] secondsFromGMTForDate:date] != [FHMskTimeZone() secondsFromGMTForDate:date];
+}
+
+static NSString *FHLocalTimeString(NSDate *date) {
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"ru_RU"];
+    df.timeZone = [NSTimeZone localTimeZone];
+    df.dateFormat = @"HH:mm";
+    return [df stringFromDate:date] ?: @"";
+}
+
+static NSString *FHLocalShortDateTimeString(NSDate *date) {
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"ru_RU"];
+    df.timeZone = [NSTimeZone localTimeZone];
+    df.dateFormat = @"dd.MM HH:mm";
+    return [df stringFromDate:date] ?: @"";
+}
+
+static void FHScheduleBookingReminder(FHPcBooking *booking, NSString *pcName) {
+    if (!booking || booking.bookingId <= 0) return;
+    NSDate *start = [booking parsedStartDate];
+    if (!start) return;
+    NSDate *fireDate = [start dateByAddingTimeInterval:-15.0 * 60.0];
+    if ([fireDate timeIntervalSinceNow] <= 10.0) return;
+
+    UNUserNotificationCenter *center = [UNUserNotificationCenter currentNotificationCenter];
+    NSString *reqId = [NSString stringWithFormat:@"fh.booking.%ld", (long)booking.bookingId];
+    [center removePendingNotificationRequestsWithIdentifiers:@[reqId]];
+    [center requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                          completionHandler:^(BOOL granted, NSError * _Nullable error) {
+        if (!granted) return;
+        UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+        content.title = @"Через 15 минут начнётся бронь";
+        content.body = pcName.length > 0
+            ? [NSString stringWithFormat:@"ПК «%@» будет ждать вас. Не пропустите слот, чтобы бронь не сгорела.", pcName]
+            : @"Ваш забронированный ПК скоро освободится. Не пропустите слот.";
+        content.sound = [UNNotificationSound defaultSound];
+        NSDateComponents *comps = [[NSCalendar currentCalendar] components:(NSCalendarUnitYear | NSCalendarUnitMonth | NSCalendarUnitDay | NSCalendarUnitHour | NSCalendarUnitMinute | NSCalendarUnitSecond)
+                                                                  fromDate:fireDate];
+        UNCalendarNotificationTrigger *trigger = [UNCalendarNotificationTrigger triggerWithDateMatchingComponents:comps repeats:NO];
+        UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:reqId content:content trigger:trigger];
+        [center addNotificationRequest:req withCompletionHandler:nil];
+    }];
+}
+
 static NSString *FHFormatBookingRange(FHPcBooking *b) {
     NSDate *start = [b parsedStartDate];
     NSDate *end = [b parsedEndDate];
@@ -91,7 +141,7 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
     return [NSString stringWithFormat:@"%ld ч", (long)len];
 }
 
-@interface FHBookingSlotViewController ()
+@interface FHBookingSlotViewController () <FHGamepadNavigable>
 @property (nonatomic, strong, nullable) FHPc *pc;
 @property (nonatomic) NSInteger pcId;
 @property (nonatomic, strong, nullable) FHPcBooking *editingBooking;
@@ -145,17 +195,23 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
     [super viewDidLoad];
 
     if (self.presentingViewController && self.navigationController.viewControllers.firstObject == self) {
-        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-                                                                                             target:self action:@selector(closeModal)];
+        self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemCancel
+                                                                                  gamepadAction:FHGamepadActionBack
+                                                                                         target:self
+                                                                                       selector:@selector(closeModal)];
+    } else {
+        [FHGamepadGlyphView configureBackGlyphForViewController:self];
     }
 
-    UIBarButtonItem *refreshBtn = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
-                                                                                target:self action:@selector(refresh)];
+    UIBarButtonItem *refreshBtn = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemRefresh
+                                                                   gamepadAction:FHGamepadActionRefresh
+                                                                          target:self
+                                                                        selector:@selector(refreshTriggered)];
     refreshBtn.accessibilityLabel = @"Обновить";
     self.navigationItem.rightBarButtonItem = refreshBtn;
 
     self.refreshControl = [[UIRefreshControl alloc] init];
-    [self.refreshControl addTarget:self action:@selector(refresh) forControlEvents:UIControlEventValueChanged];
+    [self.refreshControl addTarget:self action:@selector(refreshTriggered) forControlEvents:UIControlEventValueChanged];
 
     self.lengthStepper = [[UIStepper alloc] init];
     self.lengthStepper.minimumValue = 1;
@@ -165,14 +221,18 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
 
     [self rebuildDateOptionsAndEnsureSelection];
     [self syncStepper];
-    [self refresh];
+    [self loadDataForceRefresh:NO];
 }
 
 - (void)closeModal {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
 
-- (void)refresh {
+- (void)refreshTriggered {
+    [self loadDataForceRefresh:YES];
+}
+
+- (void)loadDataForceRefresh:(BOOL)forceRefresh {
     if (self.pcId <= 0) {
         [self.refreshControl endRefreshing];
         self.loadError = @"Не указан компьютер";
@@ -185,10 +245,10 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
     self.loadingBookings = YES;
     self.loadError = nil;
 
-    BOOL needPcView = (!self.pc || !self.pc.booking);
+    BOOL needPcView = forceRefresh || (!self.pc || !self.pc.booking);
     if (needPcView) {
         self.loadingPcView = YES;
-        [[FHClient shared] fetchPcView:self.pcId expandGames:NO completion:^(FHPc * _Nullable fetchedPc, NSError * _Nullable err) {
+        [[FHClient shared] fetchPcView:self.pcId expandGames:NO forceRefresh:forceRefresh completion:^(FHPc * _Nullable fetchedPc, NSError * _Nullable err) {
             FHBookingSlotViewController *s = weakSelf;
             if (!s || s.requestToken != token) return;
             s.loadingPcView = NO;
@@ -427,7 +487,7 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
         __weak FHBookingSlotViewController *weakSelf = self;
         [FHActions presentLoginFrom:self completion:^(BOOL ok) {
             FHBookingSlotViewController *s = weakSelf;
-            if (ok && s) [s refresh];
+            if (ok && s) [s refreshTriggered];
         }];
         return;
     }
@@ -464,8 +524,21 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
     NSMutableArray<NSString *> *lines = [NSMutableArray array];
     [lines addObject:[NSString stringWithFormat:@"ПК: %@", [self pcDisplayName]]];
     [lines addObject:[NSString stringWithFormat:@"Дата: %@ (%@)", [self displayDateForDay:self.selectedDate], apiDate]];
-    [lines addObject:[NSString stringWithFormat:@"Время: %@–%@ (МСК)", apiTime, endTime]];
-    [lines addObject:[NSString stringWithFormat:@"Длительность: %ld ч", (long)self.selectedLength]];
+    if (FHDeviceDiffersFromMsk(startDate)) {
+        [lines addObject:[NSString stringWithFormat:@"Время: %@–%@ МСК (%@–%@ у вас)",
+                          apiTime, endTime, FHLocalShortDateTimeString(startDate), FHLocalTimeString(endDate)]];
+    } else {
+        [lines addObject:[NSString stringWithFormat:@"Время: %@–%@ (МСК)", apiTime, endTime]];
+    }
+    if (self.pc && self.pc.priceKopecks > 0) {
+        int64_t totalKop = self.pc.priceKopecks * self.selectedLength;
+        NSString *costText = (totalKop % 100 == 0)
+            ? [NSString stringWithFormat:@"%lld ₽", totalKop / 100]
+            : [NSString stringWithFormat:@"%.2f ₽", totalKop / 100.0];
+        [lines addObject:[NSString stringWithFormat:@"Длительность: %ld ч (примерно %@)", (long)self.selectedLength, costText]];
+    } else {
+        [lines addObject:[NSString stringWithFormat:@"Длительность: %ld ч", (long)self.selectedLength]];
+    }
 
     FHPcBookingInfo *rules = self.pc.booking;
     NSInteger penalty = rules ? rules.penalty : self.editingBooking.penalty;
@@ -481,10 +554,10 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
                                                                    message:[lines componentsJoinedByString:@"\n"]
                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
 
     __weak FHBookingSlotViewController *weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:confirmTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
+    [alert addAction:[UIAlertAction fh_actionWithTitle:confirmTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction * _Nonnull action) {
         FHBookingSlotViewController *s = weakSelf;
         if (!s) return;
         [s performSubmitWithDate:apiDate time:apiTime length:s.selectedLength];
@@ -512,6 +585,8 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
         if (booking.pcName.length == 0 && s.pc.name.length > 0) {
             booking.pcName = s.pc.name;
         }
+        FHScheduleBookingReminder(booking, [s pcDisplayName]);
+        [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
         void (^cb)(FHPcBooking *) = s.onSuccess;
         if (s.navigationController && s.navigationController.viewControllers.firstObject != s) {
             [s.navigationController popViewControllerAnimated:YES];
@@ -702,7 +777,11 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
             if (self.selectedHour >= 0) {
                 BOOL past = [self isSelectedStartPast];
                 BOOL busy = self.selectedDate ? [self isBusySlotAtDay:self.selectedDate hour:self.selectedHour] : NO;
+                NSDate *slotDate = self.selectedDate ? [self dateForDay:self.selectedDate hour:self.selectedHour] : nil;
                 NSString *timeStr = [NSString stringWithFormat:@"%02ld:00", (long)self.selectedHour];
+                if (slotDate && FHDeviceDiffersFromMsk(slotDate)) {
+                    timeStr = [NSString stringWithFormat:@"%@ МСК (%@ у вас)", timeStr, FHLocalTimeString(slotDate)];
+                }
                 if (past) {
                     cell.detailTextLabel.text = [timeStr stringByAppendingString:@" (прошло)"];
                     cell.detailTextLabel.textColor = [UIColor systemRedColor];
@@ -729,7 +808,7 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
                 cell.accessoryType = UITableViewCellAccessoryNone;
                 cell.selectionStyle = UITableViewCellSelectionStyleNone;
                 cell.textLabel.numberOfLines = 0;
-                cell.textLabel.text = @"На сегодня свободных часов нет — выберите другой день";
+                cell.textLabel.text = @"На сегодня свободных часов нет, выберите другой день";
                 cell.textLabel.textColor = [UIColor secondaryLabelColor];
                 return cell;
             }
@@ -739,7 +818,12 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
             UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"hourOpt"]
                 ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"hourOpt"];
             cell.accessoryView = nil;
-            cell.textLabel.text = [NSString stringWithFormat:@"%02ld:00", (long)h];
+            NSDate *slotDate = self.selectedDate ? [self dateForDay:self.selectedDate hour:h] : nil;
+            if (slotDate && FHDeviceDiffersFromMsk(slotDate)) {
+                cell.textLabel.text = [NSString stringWithFormat:@"%02ld:00 МСК · %@ у вас", (long)h, FHLocalTimeString(slotDate)];
+            } else {
+                cell.textLabel.text = [NSString stringWithFormat:@"%02ld:00", (long)h];
+            }
             if (busy) {
                 cell.textLabel.textColor = [UIColor tertiaryLabelColor];
                 cell.detailTextLabel.text = @"занято";
@@ -763,7 +847,15 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
             cell.textLabel.text = @"Длительность";
             cell.textLabel.textColor = [UIColor labelColor];
-            cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld ч", (long)self.selectedLength];
+            if (self.pc && self.pc.priceKopecks > 0) {
+                int64_t totalKop = self.pc.priceKopecks * self.selectedLength;
+                NSString *costText = (totalKop % 100 == 0)
+                    ? [NSString stringWithFormat:@"%lld ₽", totalKop / 100]
+                    : [NSString stringWithFormat:@"%.2f ₽", totalKop / 100.0];
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld ч · ~%@", (long)self.selectedLength, costText];
+            } else {
+                cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld ч", (long)self.selectedLength];
+            }
             cell.detailTextLabel.textColor = [self selectedIntervalConflict] ? [UIColor systemRedColor] : [UIColor labelColor];
             [self syncStepper];
             cell.accessoryView = self.lengthStepper;
@@ -901,8 +993,18 @@ static NSString *FHFormatBookingRange(FHPcBooking *b) {
     }
 
     if (ip.section == FHBookingSectionBusySlots && self.bookings.count == 0 && self.loadError.length > 0 && !self.loadingBookings) {
-        [self refresh];
+        [self refreshTriggered];
     }
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionRefresh) {
+        [self refreshTriggered];
+        return YES;
+    }
+    return NO;
 }
 
 @end

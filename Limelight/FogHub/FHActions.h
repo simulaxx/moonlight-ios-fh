@@ -37,6 +37,11 @@ NS_ASSUME_NONNULL_BEGIN
 
 + (void)openPcInMoonlight:(NSInteger)pcId from:(UIViewController *)vc completion:(nullable void (^)(BOOL ok))completion;
 
+/// Проверяет, что ссылка микрофона имеет корректную схему fogmic:// и непустой хост.
++ (BOOL)isValidMicrophoneURLString:(nullable NSString *)rawURL;
+/// Открывает ссылку микрофона (fogmic://) через UIApplication и показывает подсказку, если приложение не установлено.
++ (void)openMicrophoneURLString:(nullable NSString *)rawURL from:(UIViewController *)vc;
+
 + (NSString *)plainAddress:(nullable NSString *)address;
 + (void)addToMoonlight:(NSString *)address pcId:(NSInteger)pcId;
 + (void)setAddHostHandler:(nullable void (^)(NSString *address))handler;

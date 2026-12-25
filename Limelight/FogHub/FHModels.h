@@ -13,6 +13,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) NSInteger userId;
 @property (nonatomic, copy) NSString *login;
 @property (nonatomic) int64_t balanceKopecks;
+@property (nonatomic) NSInteger points;
 @property (nonatomic, strong, nullable) NSNumber *region;
 @property (nonatomic, copy, nullable) NSString *regionName;
 @property (nonatomic, copy, nullable) NSString *referral;
@@ -37,6 +38,13 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic) BOOL notifyCloudSave;
 @property (nonatomic) BOOL notifySession;
 @property (nonatomic) BOOL notifyPcOffline;
++ (nullable instancetype)fromDictionary:(NSDictionary *)dict;
+@end
+
+@interface FHUserMessage : NSObject
+@property (nonatomic, copy) NSString *type;
+@property (nonatomic, copy) NSString *message;
+- (NSString *)localizedTypeTitle;
 + (nullable instancetype)fromDictionary:(NSDictionary *)dict;
 @end
 
@@ -92,10 +100,17 @@ typedef NS_ENUM(NSInteger, FHLoginOutcome) {
 @property (nonatomic) BOOL important;
 @property (nonatomic, copy, nullable) NSString *dateRelease;
 @property (nonatomic) NSInteger favoriteCount;
+@property (nonatomic) BOOL isFavorite;
 @property (nonatomic, copy, nullable) NSArray<FHTag *> *tags;
+@property (nonatomic) BOOL fhSave;
+@property (nonatomic) BOOL rusVoice;
+@property (nonatomic) BOOL originalVoice;
+@property (nonatomic, copy, nullable) NSString *tag;
 
 - (nullable NSString *)preferredThumbnailURL;
 - (nullable NSString *)preferredHeaderURL;
+- (nullable NSString *)pcGameMetadataSummary;
+- (nullable NSString *)voiceSummary;
 + (nullable instancetype)fromDictionary:(NSDictionary *)dict;
 @end
 
@@ -137,8 +152,12 @@ typedef NS_ENUM(NSInteger, FHLoginOutcome) {
 @property (nonatomic) BOOL streamingMicrophone;
 @property (nonatomic) BOOL dlss5;
 @property (nonatomic) BOOL freeInstall;
+@property (nonatomic) BOOL hasAllowBonus;
+@property (nonatomic) BOOL allowBonus;
+@property (nonatomic) NSInteger bonusMinutes;
 @property (nonatomic) NSInteger favoriteCount;
 @property (nonatomic) NSInteger gameCount;
+@property (nonatomic, copy, nullable) NSString *launcherType;
 @property (nonatomic, copy, nullable) NSString *cpu;
 @property (nonatomic, copy, nullable) NSString *gpu;
 @property (nonatomic, copy, nullable) NSString *merchant;
@@ -241,9 +260,14 @@ typedef NS_ENUM(NSInteger, FHLoginOutcome) {
 @property (nonatomic) BOOL resume;
 @property (nonatomic) BOOL requiresPin;
 @property (nonatomic) int64_t priceKopecks;
+@property (nonatomic, strong, nullable) NSNumber *priceInsecureKopecks;
 @property (nonatomic) int64_t balanceKopecks;
 @property (nonatomic) NSInteger bonusMinutes;
 @property (nonatomic) BOOL useBonus;
+@property (nonatomic) BOOL hasCanUseBonus;
+@property (nonatomic) BOOL canUseBonus;
+@property (nonatomic, copy, nullable) NSString *bonusKeepLabel;
+@property (nonatomic, copy, nullable) NSString *bonusUseLabel;
 @property (nonatomic) BOOL allowInsecure;
 @property (nonatomic) BOOL insecure;
 @property (nonatomic, copy, nullable) NSString *urlMoonlight;
@@ -256,12 +280,14 @@ typedef NS_ENUM(NSInteger, FHLoginOutcome) {
 @property (nonatomic, copy, nullable) NSString *message;
 @property (nonatomic, strong, nullable) FHPc *pc;
 @property (nonatomic, strong, nullable) FHSession *session;
+@property (nonatomic, copy, nullable) NSString *urlMicrophone;
 + (nullable instancetype)fromDictionary:(NSDictionary *)dict;
 @end
 
 @interface FHFavoriteResult : NSObject
 @property (nonatomic, copy, nullable) NSString *result;
 @property (nonatomic) BOOL isFavorite;
+@property (nonatomic) BOOL isWant;
 @property (nonatomic, copy, nullable) NSString *comment;
 + (nullable instancetype)fromDictionary:(NSDictionary *)dict;
 @end

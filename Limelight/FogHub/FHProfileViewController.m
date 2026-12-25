@@ -9,6 +9,8 @@
 #import "FHLogViewController.h"
 #import "FHClient.h"
 #import "FHActions.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
 
 @interface FHRegionPickerViewController () <UISearchBarDelegate>
 @property (nonatomic, strong, nullable) NSNumber *selectedRegionId;
@@ -39,8 +41,12 @@
     self.tableView.tableHeaderView = self.searchBar;
 
     if (self.presentingViewController && self.navigationController.viewControllers.firstObject == self) {
-        self.navigationItem.leftBarButtonItem = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemCancel
-                                                                                             target:self action:@selector(cancelTapped)];
+        self.navigationItem.leftBarButtonItem = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemCancel
+                                                                                  gamepadAction:FHGamepadActionBack
+                                                                                         target:self
+                                                                                       selector:@selector(cancelTapped)];
+    } else {
+        [FHGamepadGlyphView configureBackGlyphForViewController:self];
     }
 
     self.allRegions = [FHClient shared].regions ?: @[];
@@ -145,10 +151,10 @@
             tf.keyboardType = UIKeyboardTypeNumberPad;
             if (self.selectedRegionId) tf.text = [self.selectedRegionId stringValue];
         }];
-        [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+        [a addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
         __weak FHRegionPickerViewController *weakSelf = self;
         __weak UIAlertController *wa = a;
-        [a addAction:[UIAlertAction actionWithTitle:@"Выбрать" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        [a addAction:[UIAlertAction fh_actionWithTitle:@"Выбрать" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
             NSString *raw = [wa.textFields.firstObject.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             NSInteger val = raw.integerValue;
             if (raw.length == 0 || val <= 0) {
@@ -179,7 +185,17 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     FHProfileSectionCount,
 };
 
-@interface FHProfileViewController ()
+typedef NS_ENUM(NSInteger, FHProfileInfoRow) {
+    FHProfileInfoRowLogin = 0,
+    FHProfileInfoRowUserId,
+    FHProfileInfoRowBalance,
+    FHProfileInfoRowPoints,
+    FHProfileInfoRowRegion,
+    FHProfileInfoRowReferralMy,
+    FHProfileInfoRowReferral,
+};
+
+@interface FHProfileViewController () <FHGamepadNavigable>
 @property (nonatomic, strong, nullable) FHUser *user;
 @property (nonatomic, strong, nullable) FHNotificationsSettings *notifications;
 @property (nonatomic) BOOL loadingUser, loadingNotifs, saving, regeneratingToken;
@@ -198,25 +214,38 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     self.user = [FHClient shared].currentUser;
     self.notifications = [FHClient shared].notificationsSettings;
 
-    UIBarButtonItem *refresh = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
-                                                                             target:self action:@selector(reloadAll)];
+    [FHGamepadGlyphView configureBackGlyphForViewController:self];
+
+    UIBarButtonItem *refresh = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemRefresh
+                                                                gamepadAction:FHGamepadActionRefresh
+                                                                       target:self
+                                                                     selector:@selector(refreshTriggered)];
     refresh.accessibilityLabel = @"Обновить";
     self.navigationItem.rightBarButtonItem = refresh;
 
     self.refreshControl = [[UIRefreshControl alloc] init];
-    [self.refreshControl addTarget:self action:@selector(reloadAll) forControlEvents:UIControlEventValueChanged];
+    [self.refreshControl addTarget:self action:@selector(refreshTriggered) forControlEvents:UIControlEventValueChanged];
 
-    [self reloadAll];
+    [self loadAllForceRefresh:NO];
 }
 
-- (void)reloadAll {
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [FHGamepadGlyphView configureBackGlyphForViewController:self];
+}
+
+- (void)refreshTriggered {
+    [self loadAllForceRefresh:YES];
+}
+
+- (void)loadAllForceRefresh:(BOOL)forceRefresh {
     FHClient *c = [FHClient shared];
     self.loadingUser = YES;
     self.loadingNotifs = YES;
     self.notifsError = nil;
     __weak FHProfileViewController *weakSelf = self;
 
-    [c fetchMe:^(FHUser *user, NSError *err) {
+    [c fetchMeWithForceRefresh:forceRefresh completion:^(FHUser *user, NSError *err) {
         FHProfileViewController *s = weakSelf;
         if (!s) return;
         s.loadingUser = NO;
@@ -227,7 +256,7 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
         if (user && s.onUpdate) s.onUpdate();
     }];
 
-    [c fetchNotifications:^(FHNotificationsSettings *settings, NSError *err) {
+    [c fetchNotificationsWithForceRefresh:forceRefresh completion:^(FHNotificationsSettings *settings, NSError *err) {
         FHProfileViewController *s = weakSelf;
         if (!s) return;
         s.loadingNotifs = NO;
@@ -280,6 +309,7 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
 }
 
 - (void)switchToggled:(UISwitch *)sw {
+    [[[UISelectionFeedbackGenerator alloc] init] selectionChanged];
     NSInteger tag = sw.tag;
     BOOL on = sw.isOn;
     switch (tag) {
@@ -312,13 +342,30 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     }
 }
 
+- (NSArray<NSNumber *> *)infoRowKinds {
+    NSMutableArray<NSNumber *> *rows = [NSMutableArray arrayWithObjects:
+        @(FHProfileInfoRowLogin),
+        @(FHProfileInfoRowUserId),
+        @(FHProfileInfoRowBalance),
+        nil];
+    if (self.user && self.user.points > 0) {
+        [rows addObject:@(FHProfileInfoRowPoints)];
+    }
+    [rows addObjectsFromArray:@[
+        @(FHProfileInfoRowRegion),
+        @(FHProfileInfoRowReferralMy),
+        @(FHProfileInfoRowReferral),
+    ]];
+    return rows;
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return FHProfileSectionCount;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     switch (section) {
-        case FHProfileSectionInfo: return 6;
+        case FHProfileSectionInfo: return (NSInteger)[self infoRowKinds].count;
         case FHProfileSectionSecurity: return 6;
         case FHProfileSectionClient: return 3;
         case FHProfileSectionNotifications: return self.notifications ? 6 : 1;
@@ -384,16 +431,21 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)ip {
     FHUser *u = self.user;
     if (ip.section == FHProfileSectionInfo) {
-        switch (ip.row) {
-            case 0: return [self infoCellTitle:@"Логин" detail:(u.login.length ? u.login : @"-") selectable:NO disclosure:NO];
-            case 1: return [self infoCellTitle:@"ID пользователя" detail:(u.userId > 0 ? [NSString stringWithFormat:@"%ld", (long)u.userId] : @"-") selectable:NO disclosure:NO];
-            case 2: return [self infoCellTitle:@"Баланс" detail:(u ? [NSString stringWithFormat:@"%@ ₽", [u formattedBalanceRub]] : @"-") selectable:YES disclosure:YES];
-            case 3: {
+        NSArray<NSNumber *> *rows = [self infoRowKinds];
+        FHProfileInfoRow kind = (FHProfileInfoRow)rows[(NSUInteger)ip.row].integerValue;
+        switch (kind) {
+            case FHProfileInfoRowLogin: return [self infoCellTitle:@"Логин" detail:(u.login.length ? u.login : @"-") selectable:NO disclosure:NO];
+            case FHProfileInfoRowUserId: return [self infoCellTitle:@"ID пользователя" detail:(u.userId > 0 ? [NSString stringWithFormat:@"%ld", (long)u.userId] : @"-") selectable:NO disclosure:NO];
+            case FHProfileInfoRowBalance: return [self infoCellTitle:@"Баланс" detail:(u ? [NSString stringWithFormat:@"%@ ₽", [u formattedBalanceRub]] : @"-") selectable:YES disclosure:YES];
+            case FHProfileInfoRowPoints: return [self infoCellTitle:@"Бонусные очки" detail:[NSString stringWithFormat:@"%ld", (long)u.points] selectable:NO disclosure:NO];
+            case FHProfileInfoRowRegion: {
                 NSString *reg = u.regionName.length ? u.regionName : (u.region ? [NSString stringWithFormat:@"ID %@", u.region] : @"-");
                 return [self infoCellTitle:@"Регион" detail:reg selectable:YES disclosure:YES];
             }
-            case 4: return [self infoCellTitle:@"Мой реферальный код" detail:(u.referralMy.length ? u.referralMy : @"-") selectable:(u.referralMy.length > 0) disclosure:NO];
-            default: return [self infoCellTitle:@"Пригласил" detail:(u.referral.length ? u.referral : @"-") selectable:NO disclosure:NO];
+            case FHProfileInfoRowReferralMy: return [self infoCellTitle:@"Мой реферальный код" detail:(u.referralMy.length ? u.referralMy : @"-") selectable:(u.referralMy.length > 0) disclosure:NO];
+            case FHProfileInfoRowReferral:
+            default:
+                return [self infoCellTitle:@"Пригласил" detail:(u.referral.length ? u.referral : @"-") selectable:NO disclosure:NO];
         }
     }
     if (ip.section == FHProfileSectionSecurity) {
@@ -430,7 +482,7 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     }
     if (ip.section == FHProfileSectionClient) {
         switch (ip.row) {
-            case 0: return [self switchCellTitle:@"Продолжить в Moonlight" on:u.resume tag:201 enabled:(u != nil)];
+            case 0: return [self switchCellTitle:@"Быстрое продолжение" on:u.resume tag:201 enabled:(u != nil)];
             case 1: {
                 NSString *iv = (u && u.interval > 0) ? [NSString stringWithFormat:@"%ld мин", (long)u.interval] : @"-";
                 return [self infoCellTitle:@"Интервал обновления плагина" detail:iv selectable:(u != nil) disclosure:YES];
@@ -468,24 +520,42 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     __weak FHProfileViewController *weakSelf = self;
 
     if (ip.section == FHProfileSectionInfo) {
-        if (ip.row == 2) {
+        NSArray<NSNumber *> *rows = [self infoRowKinds];
+        if ((NSUInteger)ip.row >= rows.count) return;
+        FHProfileInfoRow kind = (FHProfileInfoRow)rows[(NSUInteger)ip.row].integerValue;
+        if (kind == FHProfileInfoRowBalance) {
             FHBalanceViewController *bal = [FHBalanceViewController new];
-            bal.onBalanceChange = ^{ [weakSelf reloadAll]; };
+            bal.onBalanceChange = ^{ [weakSelf loadAllForceRefresh:YES]; };
             [self.navigationController pushViewController:bal animated:YES];
-        } else if (ip.row == 3 && self.user) {
+        } else if (kind == FHProfileInfoRowRegion && self.user) {
             FHRegionPickerViewController *picker = [[FHRegionPickerViewController alloc] initWithSelectedRegionId:self.user.region];
             picker.onSelect = ^(NSNumber *regionId, NSString *regionName) {
                 [weakSelf patchUser:@{@"region": regionId ?: [NSNull null]} revertSwitch:nil oldValue:NO];
             };
             [self.navigationController pushViewController:picker animated:YES];
-        } else if (ip.row == 4 && self.user.referralMy.length) {
-            [UIPasteboard generalPasteboard].string = self.user.referralMy;
-            UIAlertController *a = [UIAlertController alertControllerWithTitle:nil message:@"Реферальный код скопирован" preferredStyle:UIAlertControllerStyleAlert];
-            [self presentViewController:a animated:YES completion:^{
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [a dismissViewControllerAnimated:YES completion:nil];
-                });
-            }];
+        } else if (kind == FHProfileInfoRowReferralMy && self.user.referralMy.length) {
+            NSString *code = [self.user.referralMy copy];
+            UITableViewCell *cell = [tableView cellForRowAtIndexPath:ip];
+            UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Реферальный код"
+                                                                           message:code
+                                                                    preferredStyle:UIAlertControllerStyleActionSheet];
+            [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Скопировать код" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                [UIPasteboard generalPasteboard].string = code;
+                [[[UINotificationFeedbackGenerator alloc] init] notificationOccurred:UINotificationFeedbackTypeSuccess];
+            }]];
+            [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Поделиться…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+                FHProfileViewController *s = weakSelf;
+                if (!s) return;
+                NSString *shareText = [NSString stringWithFormat:@"Мой реферальный код в FogHub: %@ (https://foghub.ru)", code];
+                UIActivityViewController *act = [[UIActivityViewController alloc] initWithActivityItems:@[shareText] applicationActivities:nil];
+                act.popoverPresentationController.sourceView = cell ?: s.view;
+                act.popoverPresentationController.sourceRect = cell ? cell.bounds : CGRectMake(CGRectGetMidX(s.view.bounds), CGRectGetMidY(s.view.bounds), 1, 1);
+                [s presentViewController:act animated:YES completion:nil];
+            }]];
+            [sheet addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+            sheet.popoverPresentationController.sourceView = cell ?: self.view;
+            sheet.popoverPresentationController.sourceRect = cell ? cell.bounds : CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+            [self presentViewController:sheet animated:YES completion:nil];
         }
         return;
     }
@@ -509,7 +579,7 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     }
 
     if (ip.section == FHProfileSectionNotifications && !self.notifications && !self.loadingNotifs) {
-        [self reloadAll];
+        [self loadAllForceRefresh:YES];
     }
 }
 
@@ -518,9 +588,9 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
     UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Перевыпустить API-токен?"
                                                                message:@"Старый токен сразу перестанет работать. Новый токен сохранится в Keychain этого устройства (доступно только игрокам)."
                                                         preferredStyle:UIAlertControllerStyleAlert];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
     __weak FHProfileViewController *weakSelf = self;
-    [a addAction:[UIAlertAction actionWithTitle:@"Перевыпустить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Перевыпустить" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *x) {
         FHProfileViewController *s0 = weakSelf;
         if (!s0 || s0.regeneratingToken) return;
         s0.regeneratingToken = YES;
@@ -549,12 +619,12 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
                                                         preferredStyle:UIAlertControllerStyleActionSheet];
     __weak FHProfileViewController *weakSelf = self;
     for (NSNumber *mins in @[@1, @2, @3, @5, @10, @15, @30]) {
-        [a addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%ld мин", (long)mins.integerValue]
-                                              style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+        [a addAction:[UIAlertAction fh_actionWithTitle:[NSString stringWithFormat:@"%ld мин", (long)mins.integerValue]
+                                                 style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
             [weakSelf patchUser:@{@"interval": mins} revertSwitch:nil oldValue:NO];
         }]];
     }
-    [a addAction:[UIAlertAction actionWithTitle:@"Другое значение…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Другое значение…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
         UIAlertController *inp = [UIAlertController alertControllerWithTitle:@"Интервал обновления"
                                                                      message:@"Введите число минут"
                                                               preferredStyle:UIAlertControllerStyleAlert];
@@ -563,16 +633,16 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
             tf.keyboardType = UIKeyboardTypeNumberPad;
             if (weakSelf.user.interval > 0) tf.text = [@(weakSelf.user.interval) stringValue];
         }];
-        [inp addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+        [inp addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
         __weak UIAlertController *wi = inp;
-        [inp addAction:[UIAlertAction actionWithTitle:@"Сохранить" style:UIAlertActionStyleDefault handler:^(UIAlertAction *y) {
+        [inp addAction:[UIAlertAction fh_actionWithTitle:@"Сохранить" style:UIAlertActionStyleDefault handler:^(UIAlertAction *y) {
             NSInteger v = [wi.textFields.firstObject.text integerValue];
             if (v <= 0) { [FHActions showError:@"Укажите положительное число минут" from:weakSelf]; return; }
             [weakSelf patchUser:@{@"interval": @(v)} revertSwitch:nil oldValue:NO];
         }]];
         [weakSelf presentViewController:inp animated:YES completion:nil];
     }]];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
     a.popoverPresentationController.sourceView = cell ?: self.view;
     a.popoverPresentationController.sourceRect = cell ? cell.bounds : CGRectZero;
     [self presentViewController:a animated:YES completion:nil];
@@ -592,10 +662,10 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
         tf.secureTextEntry = YES;
         tf.textContentType = UITextContentTypeNewPassword;
     }];
-    [a addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
     __weak FHProfileViewController *weakSelf = self;
     __weak UIAlertController *wa = a;
-    [a addAction:[UIAlertAction actionWithTitle:@"Сохранить" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
+    [a addAction:[UIAlertAction fh_actionWithTitle:@"Сохранить" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) {
         NSString *p1 = wa.textFields[0].text ?: @"";
         NSString *p2 = wa.textFields[1].text ?: @"";
         if (p1.length < 8 || p1.length > 20) {
@@ -618,6 +688,20 @@ typedef NS_ENUM(NSInteger, FHProfileSection) {
         }];
     }]];
     [self presentViewController:a animated:YES completion:nil];
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionRefresh) {
+        [self refreshTriggered];
+        return YES;
+    }
+    return NO;
+}
+
+- (void)fh_gamepadStateDidChange {
+    [FHGamepadGlyphView configureBackGlyphForViewController:self];
 }
 
 @end

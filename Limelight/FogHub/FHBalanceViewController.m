@@ -10,6 +10,8 @@
 #import "FHOperationsViewController.h"
 #import "FHClient.h"
 #import "FHActions.h"
+#import "FHGamepadService.h"
+#import "FHGamepadGlyphView.h"
 
 typedef NS_ENUM(NSInteger, FHBalanceSection) {
     FHBalanceSectionSummary = 0,
@@ -17,8 +19,20 @@ typedef NS_ENUM(NSInteger, FHBalanceSection) {
     FHBalanceSectionCount,
 };
 
-static NSString * _Nullable sLastReceiptEmail = nil;
-static NSInteger sLastReceiptUserId = 0;
+static NSString *FHReceiptEmailKeyForUser(NSInteger userId) {
+    return userId > 0 ? [NSString stringWithFormat:@"FHReceiptEmail_%ld", (long)userId] : @"FHReceiptEmail_default";
+}
+
+static NSString * _Nullable FHLoadSavedReceiptEmail(NSInteger userId) {
+    NSString *s = [[NSUserDefaults standardUserDefaults] stringForKey:FHReceiptEmailKeyForUser(userId)];
+    return s.length > 0 ? s : nil;
+}
+
+static void FHSaveReceiptEmail(NSString * _Nullable email, NSInteger userId) {
+    NSString *key = FHReceiptEmailKeyForUser(userId);
+    if (email.length > 0) [[NSUserDefaults standardUserDefaults] setObject:email forKey:key];
+    else [[NSUserDefaults standardUserDefaults] removeObjectForKey:key];
+}
 
 static NSString *FHPlanDisplayTitle(FHPlan *plan) {
     if (plan.name.length > 0) return plan.name;
@@ -26,7 +40,7 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
     return [NSString stringWithFormat:@"Тариф #%ld", (long)plan.planId];
 }
 
-@interface FHBalanceViewController () <SFSafariViewControllerDelegate>
+@interface FHBalanceViewController () <SFSafariViewControllerDelegate, FHGamepadNavigable>
 @property (nonatomic, strong, nullable) FHUser *user;
 @property (nonatomic, copy) NSArray<FHPlan *> *plans;
 @property (nonatomic) BOOL loadingUser;
@@ -59,30 +73,36 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
     [super viewDidLoad];
     self.title = @"Баланс";
     self.user = [FHClient shared].currentUser;
-    if (sLastReceiptUserId > 0 && self.user.userId > 0 && sLastReceiptUserId != self.user.userId) {
-        sLastReceiptEmail = nil;
-    }
-    if (self.user.userId > 0) {
-        sLastReceiptUserId = self.user.userId;
-    }
+    [FHGamepadGlyphView configureBackGlyphForViewController:self];
 
-    UIBarButtonItem *refresh = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemRefresh
-                                                                             target:self action:@selector(reloadAll)];
+    UIBarButtonItem *refresh = [FHGamepadGlyphView barButtonItemWithSystemItem:UIBarButtonSystemItemRefresh
+                                                                gamepadAction:FHGamepadActionRefresh
+                                                                       target:self
+                                                                     selector:@selector(refreshTriggered)];
     refresh.accessibilityLabel = @"Обновить";
     self.navigationItem.rightBarButtonItem = refresh;
 
     self.refreshControl = [[UIRefreshControl alloc] init];
-    [self.refreshControl addTarget:self action:@selector(reloadAll) forControlEvents:UIControlEventValueChanged];
+    [self.refreshControl addTarget:self action:@selector(refreshTriggered) forControlEvents:UIControlEventValueChanged];
 
     [[NSNotificationCenter defaultCenter] addObserver:self
                                              selector:@selector(applicationDidBecomeActive:)
                                                  name:UIApplicationDidBecomeActiveNotification
                                                object:nil];
 
-    [self reloadAll];
+    [self loadAllForceRefresh:NO];
 }
 
-- (void)reloadAll {
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [FHGamepadGlyphView configureBackGlyphForViewController:self];
+}
+
+- (void)refreshTriggered {
+    [self loadAllForceRefresh:YES];
+}
+
+- (void)loadAllForceRefresh:(BOOL)forceRefresh {
     FHClient *c = [FHClient shared];
     NSUInteger token = ++self.requestToken;
     self.loadingUser = YES;
@@ -93,17 +113,11 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
     }
 
     __weak FHBalanceViewController *weakSelf = self;
-    [c fetchMe:^(FHUser *user, NSError *err) {
+    [c fetchMeWithForceRefresh:forceRefresh completion:^(FHUser *user, NSError *err) {
         FHBalanceViewController *s = weakSelf;
         if (!s || s.requestToken != token) return;
         s.loadingUser = NO;
         if (user) {
-            if (sLastReceiptUserId > 0 && user.userId > 0 && sLastReceiptUserId != user.userId) {
-                sLastReceiptEmail = nil;
-            }
-            if (user.userId > 0) {
-                sLastReceiptUserId = user.userId;
-            }
             s.user = user;
         } else if (err && s.view.window && !s.plansError) {
             [FHActions showError:err.localizedDescription ?: @"Не удалось загрузить баланс" from:s];
@@ -112,7 +126,7 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
         [s.tableView reloadData];
     }];
 
-    [c fetchPlansWithCompletion:^(NSArray<FHPlan *> *plans, NSError *err) {
+    [c fetchPlansWithForceRefresh:forceRefresh completion:^(NSArray<FHPlan *> *plans, NSError *err) {
         FHBalanceViewController *s = weakSelf;
         if (!s || s.requestToken != token) return;
         s.loadingPlans = NO;
@@ -151,7 +165,7 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
 
 - (void)refreshBalanceAfterPayment {
     __weak FHBalanceViewController *weakSelf = self;
-    [[FHClient shared] fetchMe:^(FHUser *user, NSError *error) {
+    [[FHClient shared] fetchMeWithForceRefresh:YES completion:^(FHUser *user, NSError *error) {
         FHBalanceViewController *s = weakSelf;
         if (!s) return;
         if (user) {
@@ -173,12 +187,13 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
         [msg appendFormat:@"\nБонус: +%ld ₽", (long)plan.bonusRub];
     }
     if (plan.length > 0) {
-        [msg appendFormat:@"\nСрок: %ld", (long)plan.length];
+        [msg appendFormat:@"\nСрок действия: %ld дн.", (long)plan.length];
     }
 
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:planTitle
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleAlert];
+    NSString *savedEmail = FHLoadSavedReceiptEmail(self.user.userId);
     [alert addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.keyboardType = UIKeyboardTypeEmailAddress;
         tf.textContentType = UITextContentTypeEmailAddress;
@@ -186,16 +201,16 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
         tf.placeholder = @"Email для чека (для Юкассы)";
-        if (sLastReceiptEmail.length > 0) {
-            tf.text = sLastReceiptEmail;
+        if (savedEmail.length > 0) {
+            tf.text = savedEmail;
         }
     }];
 
-    [alert addAction:[UIAlertAction actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
+    [alert addAction:[UIAlertAction fh_actionWithTitle:@"Отмена" style:UIAlertActionStyleCancel handler:nil]];
 
     __weak FHBalanceViewController *weakSelf = self;
     __weak UIAlertController *weakAlert = alert;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Перейти к оплате"
+    [alert addAction:[UIAlertAction fh_actionWithTitle:@"Перейти к оплате"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
         FHBalanceViewController *s0 = weakSelf;
@@ -203,10 +218,7 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
 
         NSString *rawEmail = weakAlert.textFields.firstObject.text ?: @"";
         NSString *email = [rawEmail stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        sLastReceiptEmail = email.length > 0 ? email : nil;
-        if (s0.user.userId > 0) {
-            sLastReceiptUserId = s0.user.userId;
-        }
+        FHSaveReceiptEmail(email.length > 0 ? email : nil, s0.user.userId);
 
         s0.creatingPayment = YES;
         [s0.tableView reloadData];
@@ -243,13 +255,17 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+- (BOOL)showsPointsRow {
+    return self.user != nil && self.user.points > 0;
+}
+
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView {
     return FHBalanceSectionCount;
 }
 
 - (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
     if (section == FHBalanceSectionSummary) {
-        return 2;
+        return [self showsPointsRow] ? 3 : 2;
     }
     return MAX((NSInteger)self.plans.count, 1);
 }
@@ -273,6 +289,17 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
             cell.detailTextLabel.text = bal.length > 0
                 ? [NSString stringWithFormat:@"%@ ₽", bal]
                 : (self.loadingUser ? @"Загрузка…" : @"-");
+            cell.accessoryView = nil;
+            cell.accessoryType = UITableViewCellAccessoryNone;
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            return cell;
+        }
+        if ([self showsPointsRow] && ip.row == 1) {
+            UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"balance"]
+                ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:@"balance"];
+            cell.textLabel.text = @"Бонусные очки";
+            cell.textLabel.textColor = [UIColor labelColor];
+            cell.detailTextLabel.text = [NSString stringWithFormat:@"%ld", (long)self.user.points];
             cell.accessoryView = nil;
             cell.accessoryType = UITableViewCellAccessoryNone;
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -323,7 +350,7 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
         [detail appendFormat:@" · +%ld ₽ бонус", (long)plan.bonusRub];
     }
     if (plan.length > 0) {
-        [detail appendFormat:@", срок %ld", (long)plan.length];
+        [detail appendFormat:@" · %ld дн.", (long)plan.length];
     }
     cell.detailTextLabel.text = detail;
     cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
@@ -336,7 +363,8 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)ip {
     [tableView deselectRowAtIndexPath:ip animated:YES];
     if (ip.section == FHBalanceSectionSummary) {
-        if (ip.row == 1) {
+        NSInteger historyRow = [self showsPointsRow] ? 2 : 1;
+        if (ip.row == historyRow) {
             FHOperationsViewController *ops = [FHOperationsViewController new];
             [self.navigationController pushViewController:ops animated:YES];
         }
@@ -345,13 +373,27 @@ static NSString *FHPlanDisplayTitle(FHPlan *plan) {
 
     if (self.plans.count == 0) {
         if (self.plansError.length > 0 && !self.loadingPlans) {
-            [self reloadAll];
+            [self refreshTriggered];
         }
         return;
     }
 
     if ((NSUInteger)ip.row >= self.plans.count) return;
     [self confirmTopUpForPlan:self.plans[ip.row]];
+}
+
+#pragma mark - FHGamepadNavigable
+
+- (BOOL)fh_handleGamepadAction:(FHGamepadAction)action {
+    if (action == FHGamepadActionRefresh) {
+        [self refreshTriggered];
+        return YES;
+    }
+    return NO;
+}
+
+- (void)fh_gamepadStateDidChange {
+    [FHGamepadGlyphView configureBackGlyphForViewController:self];
 }
 
 @end

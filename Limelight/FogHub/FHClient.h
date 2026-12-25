@@ -17,6 +17,7 @@ extern NSString *const FHApiPcBasePath;
 extern NSString *const FHApiGameBasePath;
 extern NSString *const FHApiSessionBasePath;
 extern NSString *const FHAddMoonlightHostNotification;   // userInfo: @{@"address": "host:port", @"pcId": @N}
+extern NSString *const FHAuthStateDidChangeNotification;
 extern NSString *const FHErrorDomain;
 extern NSString *const FHRequires2FAErrorKey;   // @(YES) в userInfo, если при входе по Keychain потребовался код 2FA
 extern NSString *const FHSessionRefreshedErrorKey; // @(YES) в userInfo, если сессия обновлена, но небезопасный запрос не повторялся
@@ -81,20 +82,34 @@ typedef NS_ENUM(NSInteger, FHSessionCheck) {
 - (void)logout;
 
 - (void)fetchMe:(void (^)(FHUser * _Nullable user, NSError * _Nullable error))completion;
+- (void)fetchMeWithForceRefresh:(BOOL)forceRefresh
+                     completion:(void (^)(FHUser * _Nullable user, NSError * _Nullable error))completion;
 - (void)updateUserFields:(NSDictionary *)fields
               completion:(void (^)(FHUser * _Nullable user, NSError * _Nullable error))completion;
 - (void)fetchNotifications:(void (^)(FHNotificationsSettings * _Nullable settings, NSError * _Nullable error))completion;
+- (void)fetchNotificationsWithForceRefresh:(BOOL)forceRefresh
+                                completion:(void (^)(FHNotificationsSettings * _Nullable settings, NSError * _Nullable error))completion;
 - (void)updateNotificationsFields:(NSDictionary *)fields
                        completion:(void (^)(FHNotificationsSettings * _Nullable settings, NSError * _Nullable error))completion;
+/// GET /gamer/user/messages: сервер очищает прочитанные сообщения из кеша, клиент их не кеширует.
+- (void)fetchUserMessagesWithCompletion:(void (^)(NSArray<FHUserMessage *> * _Nullable messages, NSError * _Nullable error))completion;
 /// POST /gamer/user/regenerate-api-token: вызывать только по явному подтверждению пользователя.
 - (void)regenerateApiTokenWithCompletion:(void (^)(FHLoginResult *result))completion;
 - (void)fetchBalance:(void (^)(NSString * _Nullable balance, NSError * _Nullable error))completion;
 
 - (void)fetchPlansWithCompletion:(void (^)(NSArray<FHPlan *> * _Nullable plans, NSError * _Nullable error))completion;
+- (void)fetchPlansWithForceRefresh:(BOOL)forceRefresh
+                        completion:(void (^)(NSArray<FHPlan *> * _Nullable plans, NSError * _Nullable error))completion;
 - (void)fetchOperationsWithType:(nullable NSNumber *)type
                          dateIn:(nullable NSString *)dateIn
                            page:(NSInteger)page
                         perPage:(NSInteger)perPage
+                     completion:(void (^)(FHOperationListPage * _Nullable pageResult, NSError * _Nullable error))completion;
+- (void)fetchOperationsWithType:(nullable NSNumber *)type
+                         dateIn:(nullable NSString *)dateIn
+                           page:(NSInteger)page
+                        perPage:(NSInteger)perPage
+                   forceRefresh:(BOOL)forceRefresh
                      completion:(void (^)(FHOperationListPage * _Nullable pageResult, NSError * _Nullable error))completion;
 /// POST /gamer/user/pay: вызывать только после подтверждения пользователя.
 - (void)createPaymentForPlan:(NSInteger)planId
@@ -116,12 +131,29 @@ typedef NS_ENUM(NSInteger, FHSessionCheck) {
            gameId:(nullable NSNumber *)gameId
       expandGames:(BOOL)expandGames
        completion:(void (^)(FHPcListPage * _Nullable pageResult, NSError * _Nullable error))completion;
+- (void)fetchList:(FHListMode)mode
+             page:(NSInteger)page
+          perPage:(NSInteger)perPage
+           search:(nullable NSString *)search
+         regionId:(nullable NSNumber *)regionId
+           gameId:(nullable NSNumber *)gameId
+      expandGames:(BOOL)expandGames
+     forceRefresh:(BOOL)forceRefresh
+       completion:(void (^)(FHPcListPage * _Nullable pageResult, NSError * _Nullable error))completion;
 - (void)fetchAllList:(FHListMode)mode
               search:(nullable NSString *)search
             regionId:(nullable NSNumber *)regionId
               gameId:(nullable NSNumber *)gameId
          expandGames:(BOOL)expandGames
             maxPages:(NSInteger)maxPages
+          completion:(void (^)(NSArray<FHPc *> * _Nullable pcs, NSInteger totalCount, NSError * _Nullable error))completion;
+- (void)fetchAllList:(FHListMode)mode
+              search:(nullable NSString *)search
+            regionId:(nullable NSNumber *)regionId
+              gameId:(nullable NSNumber *)gameId
+         expandGames:(BOOL)expandGames
+            maxPages:(NSInteger)maxPages
+        forceRefresh:(BOOL)forceRefresh
           completion:(void (^)(NSArray<FHPc *> * _Nullable pcs, NSInteger totalCount, NSError * _Nullable error))completion;
 
 - (void)fetchBookingsForPc:(NSInteger)pcId
@@ -148,8 +180,16 @@ typedef NS_ENUM(NSInteger, FHSessionCheck) {
 - (void)fetchMyBookingsWithCompletion:(void (^)(NSArray<FHPcBooking *> * _Nullable bookings,
                                                 NSDictionary<NSNumber *, FHPc *> * _Nullable pcsById,
                                                 NSError * _Nullable error))completion;
+- (void)fetchMyBookingsWithForceRefresh:(BOOL)forceRefresh
+                             completion:(void (^)(NSArray<FHPcBooking *> * _Nullable bookings,
+                                                NSDictionary<NSNumber *, FHPc *> * _Nullable pcsById,
+                                                NSError * _Nullable error))completion;
 - (void)fetchPcView:(NSInteger)pcId
         expandGames:(BOOL)expandGames
+         completion:(void (^)(FHPc * _Nullable pc, NSError * _Nullable error))completion;
+- (void)fetchPcView:(NSInteger)pcId
+        expandGames:(BOOL)expandGames
+       forceRefresh:(BOOL)forceRefresh
          completion:(void (^)(FHPc * _Nullable pc, NSError * _Nullable error))completion;
 - (void)fetchPc:(NSInteger)pcId completion:(void (^)(FHPc * _Nullable pc, NSError * _Nullable error))completion;
 - (void)setFavoritePc:(NSInteger)pcId
@@ -162,11 +202,29 @@ typedef NS_ENUM(NSInteger, FHSessionCheck) {
                       page:(NSInteger)page
                    perPage:(NSInteger)perPage
                 completion:(void (^)(FHGameListPage * _Nullable pageResult, NSError * _Nullable error))completion;
+- (void)fetchGamesWithMode:(NSInteger)mode
+                      name:(nullable NSString *)name
+                      page:(NSInteger)page
+                   perPage:(NSInteger)perPage
+              forceRefresh:(BOOL)forceRefresh
+                completion:(void (^)(FHGameListPage * _Nullable pageResult, NSError * _Nullable error))completion;
 - (void)searchGamesQuery:(NSString *)query
                     page:(NSInteger)page
               completion:(void (^)(NSArray<FHGame *> * _Nullable games, BOOL hasMore, NSError * _Nullable error))completion;
+- (void)searchGamesQuery:(NSString *)query
+                    page:(NSInteger)page
+            forceRefresh:(BOOL)forceRefresh
+              completion:(void (^)(NSArray<FHGame *> * _Nullable games, BOOL hasMore, NSError * _Nullable error))completion;
 - (void)fetchGameView:(NSInteger)gameId
            completion:(void (^)(FHGame * _Nullable game, NSError * _Nullable error))completion;
+- (void)fetchGameView:(NSInteger)gameId
+         forceRefresh:(BOOL)forceRefresh
+           completion:(void (^)(FHGame * _Nullable game, NSError * _Nullable error))completion;
+- (void)setFavoriteGame:(NSInteger)gameId
+                 remove:(BOOL)remove
+                 isWant:(BOOL)isWant
+                comment:(nullable NSString *)comment
+             completion:(void (^)(FHFavoriteResult * _Nullable result, NSError * _Nullable error))completion;
 - (void)searchGames:(nullable NSString *)query
                page:(NSInteger)page
          completion:(void (^)(NSArray<FHGame *> * _Nullable games, BOOL hasMore, NSError * _Nullable error))completion;
@@ -197,6 +255,16 @@ typedef NS_ENUM(NSInteger, FHSessionCheck) {
                         perPage:(NSInteger)perPage
                    expandReview:(BOOL)expandReview
                      completion:(void (^)(FHSessionListPage * _Nullable pageResult, NSError * _Nullable error))completion;
+- (void)fetchSessionsWithStatus:(nullable NSNumber *)status
+                           pcId:(nullable NSNumber *)pcId
+                         gameId:(nullable NSNumber *)gameId
+                      dateStart:(nullable NSString *)dateStart
+                        dateEnd:(nullable NSString *)dateEnd
+                           page:(NSInteger)page
+                        perPage:(NSInteger)perPage
+                   expandReview:(BOOL)expandReview
+                   forceRefresh:(BOOL)forceRefresh
+                     completion:(void (^)(FHSessionListPage * _Nullable pageResult, NSError * _Nullable error))completion;
 - (void)fetchSessionView:(NSInteger)sessionId
             expandReview:(BOOL)expandReview
               completion:(void (^)(FHSession * _Nullable session, NSError * _Nullable error))completion;
@@ -221,8 +289,13 @@ typedef NS_ENUM(NSInteger, FHSessionCheck) {
 
 /// Список регионов с /pc/list: в API нет отдельного справочника (в /gamer/pc видны только регионы онлайн-ПК).
 - (void)fetchRegionsWithCompletion:(void (^)(NSArray<FHRegion *> *regions, NSError * _Nullable error))completion;
+- (void)fetchRegionsWithForceRefresh:(BOOL)forceRefresh
+                          completion:(void (^)(NSArray<FHRegion *> *regions, NSError * _Nullable error))completion;
 /// Достаёт с /pc/preview признак PS5 (его нет в API) и резервный адрес Moonlight из measureAverage.
 - (void)fetchPreviewExtras:(NSInteger)pcId
+                completion:(void (^)(BOOL playStation, NSString * _Nullable moonlightAddress, NSError * _Nullable error))completion;
+- (void)fetchPreviewExtras:(NSInteger)pcId
+              forceRefresh:(BOOL)forceRefresh
                 completion:(void (^)(BOOL playStation, NSString * _Nullable moonlightAddress, NSError * _Nullable error))completion;
 - (void)resolveMoonlightAddressForPc:(NSInteger)pcId
                           completion:(void (^)(NSString * _Nullable address, NSError * _Nullable error))completion;
@@ -235,6 +308,9 @@ typedef NS_ENUM(NSInteger, FHSessionCheck) {
 - (nullable NSArray<FHGame *> *)cachedGamesForPc:(NSInteger)pcId;
 - (nullable NSString *)cachedLogoForGameId:(NSInteger)gameId;
 - (nullable FHPlayInfo *)cachedPlayInfoForPc:(NSInteger)pcId;
+- (NSString *)deviceId;
+- (nullable NSString *)cachedMicrophoneURLForPc:(NSInteger)pcId;
+- (nullable NSString *)cachedMicrophoneURLForSession:(NSInteger)sessionId;
 - (BOOL)cachedStartContextForSessionId:(NSInteger)sessionId
                           bonusMinutes:(nullable NSInteger *)outBonusMinutes
                              startDate:(NSDate * _Nullable * _Nullable)outStartDate
